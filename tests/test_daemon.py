@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from ceki_sdk._client import Client
-from ceki_sdk.daemon import DaemonHTTPHandler, DaemonServer
+from ceki_sdk.daemon import DaemonHTTPHandler, DaemonServer, _health_ok, is_running
 
 
 def _make_handler(daemon: DaemonServer) -> DaemonHTTPHandler:
@@ -472,3 +472,152 @@ async def test_provider_death_cleans_session_and_ws(mock_relay):
             await asyncio.sleep(0.05)
         assert daemon._sessions == {}
         assert len(mock_relay.connections) == 0
+
+
+# ── Singleton + health-first discovery ──────────────────────────────────────
+#
+# These cover the incident where a daemon orphaned after a host restart kept
+# the port but lost /tmp/ceki-daemon.pid.  Previously every CLI decided "no
+# daemon" from the missing PID file and fell to one-shot (new p2p per command
+# → 30-90s latency + "ok but not applied").  Now the port is the source of
+# truth and the CLI routes to any live daemon — Python or JS.
+
+
+def test_singleton_lock_only_one_owner(tmp_path, monkeypatch):
+    """Two DaemonServer instances cannot both own the singleton lock."""
+    from ceki_sdk import daemon as dmod
+
+    monkeypatch.setattr(dmod, "LOCK_FILE", tmp_path / "ceki-daemon.lock")
+    s1 = DaemonServer(port=18991)
+    s2 = DaemonServer(port=18991)
+
+    fd1 = s1._acquire_singleton()
+    try:
+        assert fd1 is not None, "first daemon should win the lock"
+        fd2 = s2._acquire_singleton()
+        assert fd2 is None, "second daemon must NOT win the lock (singleton)"
+    finally:
+        s1._release_singleton()
+
+
+def test_is_running_health_first_ignores_missing_pid_file(tmp_path, monkeypatch):
+    """A live daemon on the port is 'running' even with NO pid file.
+
+    This is the exact orphan scenario: healthy daemon, /tmp/ceki-daemon.pid
+    gone.  is_running() must return True (health-first) so the CLI routes to
+    the daemon instead of falling to one-shot.
+    """
+    from ceki_sdk import daemon as dmod
+
+    # Patch the port to a real HTTP server we stand up that answers /health.
+    import http.server
+    import threading as _threading
+
+    port = 18992
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):  # silence
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _H)
+    t = _threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Force the pid file to be absent — the crux of the bug.
+        monkeypatch.setattr(dmod, "PID_FILE", tmp_path / "missing.pid")
+        monkeypatch.setenv("CEKI_DAEMON_PORT", str(port))
+        assert not dmod.PID_FILE.exists()
+        assert is_running() is True, "must detect live daemon w/o pid file"
+        assert _health_ok(port) is True
+    finally:
+        srv.shutdown()
+
+
+def test_is_running_false_when_no_daemon(tmp_path, monkeypatch):
+    """When nothing answers /health, is_running() is False and clears stale pid."""
+    from ceki_sdk import daemon as dmod
+
+    stale = tmp_path / "ceki-daemon.pid"
+    stale.write_text("999999")  # bogus pid, no daemon behind it
+    monkeypatch.setattr(dmod, "PID_FILE", stale)
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "18993")  # nothing listens here
+
+    assert is_running() is False
+    assert not stale.exists(), "stale pid file should be cleaned up"
+
+
+def test_cli_daemon_request_routes_to_live_daemon_without_pid_file(tmp_path, monkeypatch):
+    """_daemon_request must reach a live daemon even when the pid file is gone.
+
+    Regression for the incident: CLI used PID_FILE.exists() as its fast-path,
+    so an orphaned (healthy, pid-file-less) daemon was treated as "not running"
+    and every command fell to one-shot.  Now the request is health-first.
+    """
+    import asyncio
+
+    from ceki_sdk import cli as cli_mod
+    from ceki_sdk._exceptions import CekiError
+
+    import http.server
+    import threading as _threading
+
+    port = 18994
+    hit = {"count": 0}
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self):
+            hit["count"] += 1
+            # Return an explicit error for an unknown endpoint — proves the
+            # request ROUTED to the daemon rather than being refused.
+            body = b'{"ok":false,"error":"not found"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):  # silence
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _H)
+    t = _threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(cli_mod, "PID_FILE", tmp_path / "missing.pid")
+        monkeypatch.setenv("CEKI_DAEMON_PORT", str(port))
+
+        async def run():
+            # Health passes (daemon up), so we POST.  The unknown endpoint
+            # yields a structured "not found" error → proves routing to the
+            # daemon, NOT the one-shot (False, None) fallback.
+            try:
+                await cli_mod._daemon_request("/definitely-not-an-endpoint", {})
+                raise AssertionError("expected CekiError from daemon routing")
+            except CekiError as e:
+                assert "not found" in str(e)
+
+        asyncio.run(run())
+        assert hit["count"] == 1, "request must have reached the live daemon"
+    finally:
+        srv.shutdown()

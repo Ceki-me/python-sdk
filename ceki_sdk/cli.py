@@ -32,7 +32,7 @@ from ._state import (
     save_session,
     update_last_seen_ts,
 )
-from .daemon import DAEMON_HOST, PID_FILE, daemon_port, is_running
+from .daemon import DAEMON_HOST, PID_FILE, _health_ok, daemon_port, is_running
 
 
 def _out(data: Any) -> None:
@@ -127,11 +127,12 @@ async def _daemon_request(
     otherwise a successful void command falls through to the one-shot resume
     fallback which disconnects and kills the rented session.
 
-    The function checks ``PID_FILE`` first as a fast-path; if absent there is
-    no running daemon.  If present but unreachable we clean the stale file.
+    The function is health-first: a live daemon on the canonical port is the
+    source of truth (it may have lost its PID file across a host restart while
+    keeping the port).  Only when nothing answers /health do we fall back.
     """
-    if not PID_FILE.exists():
-        return False, None  # daemon not running → clean fallback
+    if not _health_ok(daemon_port()):
+        return False, None  # no live daemon → clean fallback
 
     port = daemon_port()
     url = f"http://{DAEMON_HOST}:{port}{path}"
@@ -162,7 +163,13 @@ async def _daemon_request(
 def _cmd_daemon_start() -> int:
     """Start the daemon as a detached subprocess."""
     if is_running():
-        print("daemon already running (pid {})".format(PID_FILE.read_text().strip()))
+        pid = "?"
+        if PID_FILE.exists():
+            try:
+                pid = PID_FILE.read_text().strip()
+            except OSError:
+                pass
+        print(f"daemon already running (pid {pid})")
         return 0
 
     log_path = Path("/tmp/ceki-daemon.log")
@@ -217,9 +224,14 @@ def _cmd_daemon_stop() -> int:
 
 
 def _cmd_daemon_status() -> int:
-    """Show daemon status."""
+    """Show daemon status (health-first — survives a lost PID file)."""
     if is_running():
-        pid = PID_FILE.read_text().strip()
+        pid = "?"
+        if PID_FILE.exists():
+            try:
+                pid = PID_FILE.read_text().strip()
+            except OSError:
+                pass
         port = daemon_port()
         print(f"daemon running (pid {pid}, {DAEMON_HOST}:{port})")
     else:
@@ -312,6 +324,7 @@ async def _cmd_rent(args: argparse.Namespace) -> None:
         sys.exit(6)
 
     # Fallback to one-shot (daemon unavailable)
+    _warn_one_shot("rent")
     fp_data: bool | dict = True
     if args.fingerprint_from:
         with open(args.fingerprint_from) as f:
@@ -342,7 +355,26 @@ async def _cmd_rent(args: argparse.Namespace) -> None:
             await client.disconnect()
 
 
+def _warn_one_shot(operation: str) -> None:
+    """Emit a clear warning when a command falls back to one-shot mode.
+
+    One-shot re-runs the WebRTC transport from scratch on every command
+    (new p2p + data-channel handshake), which is why a "healthy" session
+    still takes 30-90s per command.  That is almost always a symptom of the
+    daemon not being up — surfaced here so the caller/user can tell the
+    difference instead of blaming the DC.
+    """
+    port = daemon_port()
+    print(
+        f"[ceki] {operation}: daemon unavailable — running in one-shot mode "
+        f"(slow: reconnects p2p per command). Check the daemon: "
+        f"`ceki daemon status`, log /tmp/ceki-daemon.log (expected on port {port}).",
+        file=sys.stderr,
+    )
+
+
 async def _resume_browser(api_key: str, session_id: str):
+    _warn_one_shot("resume")
     client = await connect(api_key, _connect_options())
     browser = await client.resume(session_id)
     return client, browser

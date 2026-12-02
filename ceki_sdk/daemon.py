@@ -8,6 +8,7 @@ running, avoiding the one-shot disconnect → ``no_session`` cycle.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -26,10 +27,37 @@ log = logging.getLogger(__name__)
 
 DAEMON_HOST = "127.0.0.1"
 PID_FILE = Path("/tmp/ceki-daemon.pid")
+LOCK_FILE = Path("/tmp/ceki-daemon.lock")
+
+# Ports probed (in order) when the daemon auto-picks a free port.  The first
+# (18777) is the canonical singleton port shared across Python *and* JS SDKs —
+# if something already answers /health there, no second daemon is started at
+# all (health-first discovery).  The rest are fallbacks for the rare case where
+# 18777 is taken by a non-ceki process that happens to respond like us.
+_FALLBACK_PORTS = (18777, 18778, 18779, 18780)
 
 
 def daemon_port() -> int:
     return int(os.environ.get("CEKI_DAEMON_PORT", "18777"))
+
+
+def _health_ok(port: int, timeout: float = 2.0) -> bool:
+    """True when a live daemon answers /health on *port*.
+
+    This is the *source of truth* for "is the daemon running" — NOT the PID
+    file, which is lossy across host/docker restarts (the daemon orphans with
+    PPID 1 and keeps the port, while the PID file disappears).  A healthy
+    daemon on the port means every CLI — Python or JS — just talks to it.
+    """
+    try:
+        import urllib.request as _ureq
+
+        req = _ureq.Request(f"http://{DAEMON_HOST}:{port}/health")
+        with _ureq.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read())
+            return data.get("ok") is True
+    except Exception:
+        return False
 
 
 def _connect_options() -> ConnectOptions:
@@ -48,28 +76,19 @@ def _connect_options() -> ConnectOptions:
 
 
 def is_running() -> bool:
-    """Check if daemon is running via PID file + health check."""
-    if not PID_FILE.exists():
-        return False
-    try:
-        pid = int(PID_FILE.read_text().strip())
-        if pid <= 0:
-            PID_FILE.unlink(missing_ok=True)
-            return False
-    except (ValueError, OSError):
-        PID_FILE.unlink(missing_ok=True)
-        return False
-    try:
-        import urllib.request as _ureq
+    """Check if the singleton daemon is running (health-first).
 
-        port = daemon_port()
-        req = _ureq.Request(f"http://{DAEMON_HOST}:{port}/health")
-        with _ureq.urlopen(req, timeout=2) as resp:
-            data = json.loads(resp.read())
-            return data.get("ok") is True
-    except Exception:
-        PID_FILE.unlink(missing_ok=True)
-        return False
+    Health on the canonical port is authoritative; the PID file is only a
+    hint for the *active* owner and is ignored when it goes stale.  A live
+    daemon on the port — Python or JS — means "already running", and every
+    CLI (Python or JS) should just use it instead of starting its own.
+    """
+    if _health_ok(daemon_port()):
+        return True
+    # No live daemon on the canonical port.  Remove any stale PID file so a
+    # fresh daemon can take ownership cleanly.
+    PID_FILE.unlink(missing_ok=True)
+    return False
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -474,6 +493,52 @@ class DaemonServer:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, Any] = {}
         self._clients: dict[str, Any] = {}
+        self._lock_fd: int | None = None
+        self._lock_file = LOCK_FILE
+
+    # ── singleton ownership ─────────────────────────────────────────────
+
+    def _acquire_singleton(self) -> int | None:
+        """Take the flock so only one daemon process owns the server role.
+
+        Returns the open fd on success, or ``None`` when another process
+        already holds the lock (it is the active daemon).  The lock is held
+        for the lifetime of the process and released on ``_release_singleton``
+        / exit via ``close_fds``.
+        """
+        import fcntl
+
+        fd = os.open(str(self._lock_file), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        os.truncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        return fd
+
+    def _release_singleton(self) -> None:
+        if self._lock_fd is not None:
+            import fcntl
+
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(self._lock_fd)
+            self._lock_fd = None
+            self._lock_file.unlink(missing_ok=True)
+
+    def _pick_free_port(self) -> int:
+        """Find the next free port in the fallback list (used when the
+        canonical port is held by a non-ceki process)."""
+        for port in _FALLBACK_PORTS:
+            if port == self.port:
+                continue
+            if not _health_ok(port, timeout=0.3):
+                return port
+        raise RuntimeError("no free daemon port available")
 
     # ── public API ─────────────────────────────────────────────────────
 
@@ -499,8 +564,26 @@ class DaemonServer:
                 sig, lambda: self._loop.create_task(self._shutdown()),
             )
 
-        # HTTP server in a daemon thread
-        self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
+        # Singleton ownership + free-port pick, held atomically so two agents
+        # racing to start (Python vs JS, or two Python) cannot both claim the
+        # server role.  If another daemon already owns the lock/port we stop
+        # instead of fighting for it — the CLI will just use that daemon.
+        self._lock_fd = self._acquire_singleton()
+        if self._lock_fd is None:
+            log.warning("singleton daemon already active elsewhere — not starting")
+            raise RuntimeError("daemon already active (health ok on 127.0.0.1)")
+
+        # Bind the HTTP server (auto-pick a free port if 18777 is taken by a
+        # non-ceki process that responded like us).
+        try:
+            self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.EADDRINUSE and not os.environ.get("CEKI_DAEMON_PORT"):
+                self.port = self._pick_free_port()
+                self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
+            else:
+                self._release_singleton()
+                raise
         self._httpd.daemon_server = self  # type: ignore[attr-defined]
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, daemon=True, name="http-server",
@@ -606,6 +689,7 @@ class DaemonServer:
             asyncio.create_task(self._disconnect_client(client))
 
     def _cleanup(self) -> None:
+        self._release_singleton()
         PID_FILE.unlink(missing_ok=True)
         log.info("daemon stopped")
 
