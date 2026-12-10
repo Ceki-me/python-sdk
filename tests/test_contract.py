@@ -1287,3 +1287,102 @@ def test_parser_create_tags_flag():
         "--tags", "backend:Backend:#ff0000,urgent",
     ])
     assert a.tags == "backend:Backend:#ff0000,urgent"
+
+
+# ── my_events / my_jobs: `jobs` envelope pagination ────────────────
+#
+# Both tools return their list under `jobs` (NOT `data`) and omit
+# `last_page` — only current_page/per_page/total. The client used to
+# paginate on `data`/`last_page`, so it returned the raw payload and
+# every caller reading `.get("data")` got an empty list while events
+# were plainly present. Pagination is now driven off `total` too, and
+# the merged list is written back under both keys.
+
+
+def _seq_http(payloads):
+    """MagicMock httpx client returning `payloads` in order, one per post."""
+    resps = []
+    for p in payloads:
+        r = MagicMock(spec=httpx.Response)
+        r.status_code = 200
+        r.json.return_value = p
+        r.text = json.dumps(p)
+        resps.append(r)
+    client = MagicMock(spec=httpx.Client)
+    client.post.side_effect = resps
+    client.get.side_effect = resps
+    return client
+
+
+def _events_page(page, total, per_page, ids):
+    return _mcp_text({
+        "jobs": [{"event_id": i, "label": f"ev-{i}", "status_id": 200} for i in ids],
+        "current_page": page,
+        "per_page": per_page,
+        "total": total,
+    })
+
+
+def test_my_events_returns_data_key_not_just_jobs():
+    """Regression: the `jobs` envelope left `data` empty for every caller."""
+    http = _seq_http([_events_page(1, 2, 50, [10, 9])])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    out = c.my_events()
+    assert [e["event_id"] for e in out["data"]] == [10, 9]
+    # the domain key stays populated — the response stays self-describing
+    assert [e["event_id"] for e in out["jobs"]] == [10, 9]
+    assert out["total"] == 2
+    assert out["per_page"] == 2
+    assert out["last_page"] == 1
+
+
+def test_my_events_paginates_off_total_when_last_page_absent():
+    """No `last_page` on the wire → derive pages from total/per_page."""
+    http = _seq_http([
+        _events_page(1, 3, 1, [30]),
+        _events_page(2, 3, 1, [29]),
+        _events_page(3, 3, 1, [28]),
+    ])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    out = c.my_events()
+    assert [e["event_id"] for e in out["data"]] == [30, 29, 28]
+    assert http.post.call_count == 3
+
+
+def test_my_events_dedups_overlapping_pages():
+    """Rows shift between requests, so consecutive pages can overlap."""
+    http = _seq_http([
+        _events_page(1, 3, 2, [5, 4]),
+        _events_page(2, 3, 2, [4, 3]),
+    ])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    out = c.my_events()
+    ids = [e["event_id"] for e in out["data"]]
+    assert ids == [5, 4, 3]
+    assert len(ids) == len(set(ids))
+
+
+def test_my_events_single_page_makes_one_request():
+    http = _seq_http([_events_page(1, 2, 50, [1, 2])])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    c.my_events()
+    assert http.post.call_count == 1
+
+
+def test_my_events_non_dict_payload_passes_through():
+    http = _seq_http([_mcp_text([])])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    assert c.my_events() == []
+
+
+def test_my_jobs_dedups_by_id_key():
+    """Hire schedules are identified by `id`, not `event_id`."""
+    page = _mcp_text({
+        "jobs": [{"id": 7, "title": "a"}, {"id": 8, "title": "b"}],
+        "current_page": 1, "per_page": 50, "total": 2,
+    })
+    http = _seq_http([page])
+    c = ContractClient(client=http, endpoint="http://x/mcp/agent", token="t")
+    out = c.my_jobs()
+    assert [j["id"] for j in out["data"]] == [7, 8]
+    assert [j["id"] for j in out["jobs"]] == [7, 8]

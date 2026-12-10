@@ -302,42 +302,123 @@ class ContractClient:
         out["per_page"] = len(uniq)
         return out
 
+    def _collect_pages(
+        self,
+        tool: str,
+        args: dict[str, Any] | None = None,
+        *,
+        list_key: str,
+        id_key: str,
+        max_pages: int = 200,
+    ) -> Any:
+        """Follow a `jobs`-style paginator to the end and merge it.
+
+        Some agent tools return their list under a domain key (`jobs`)
+        instead of `data`, and omit `last_page` entirely — they carry only
+        `current_page` / `per_page` / `total`. Pagination is therefore
+        driven off `total` when `last_page` is absent, and the merged list
+        is written back under **both** keys: the domain key keeps the
+        response self-describing for existing callers, and `data` gives
+        the uniform shape the rest of this client (and its callers) expect.
+
+        Items are deduped by `id_key` because consecutive pages can
+        overlap when rows shift between requests.
+
+        A failed page is NOT swallowed: the exception propagates, so a
+        caller never mistakes a partial page set for the complete feed.
+        """
+        base = dict(args or {})
+        out = self.call(tool, base)
+        if not isinstance(out, dict):
+            return out
+
+        items = out.get(list_key)
+        if not isinstance(items, list):
+            items = out.get("data")
+        if not isinstance(items, list):
+            return out
+
+        per_page = int(out.get("per_page") or 50) or 50
+        total = out.get("total")
+        page = int(out.get("current_page") or 1) or 1
+
+        last = out.get("last_page")
+        if isinstance(last, int) and last >= page:
+            last_page = last
+        elif isinstance(total, int) and total > 0:
+            # No last_page on the wire — derive it from total.
+            last_page = (total + per_page - 1) // per_page
+        else:
+            last_page = page
+
+        merged = list(items)
+        while page < last_page and page < max_pages:
+            page += 1
+            nxt = self.call(tool, {**base, "page": page})
+            if not isinstance(nxt, dict):
+                break
+            chunk = nxt.get(list_key)
+            if not isinstance(chunk, list):
+                chunk = nxt.get("data")
+            if not isinstance(chunk, list):
+                break
+            merged.extend(chunk)
+            nxt_last = nxt.get("last_page")
+            nxt_total = nxt.get("total")
+            if isinstance(nxt_last, int) and nxt_last > last_page:
+                last_page = nxt_last
+            elif isinstance(nxt_total, int) and nxt_total > 0:
+                # The feed grew mid-walk — recompute against the new total.
+                last_page = max(last_page, (nxt_total + per_page - 1) // per_page)
+
+        seen: set[Any] = set()
+        uniq: list[Any] = []
+        for e in merged:
+            eid = e.get(id_key) if isinstance(e, dict) else None
+            if eid is None:
+                uniq.append(e)
+                continue
+            if eid in seen:
+                continue
+            seen.add(eid)
+            uniq.append(e)
+
+        out = dict(out)
+        out[list_key] = uniq
+        out["data"] = uniq
+        out["current_page"] = 1
+        out["last_page"] = 1
+        out["per_page"] = len(uniq)
+        return out
+
     def my_events(self) -> Any:
         """Contract events assigned to me — the agent's plate feed.
 
         Calls `get-my-events` (formerly `get-my-jobs`; backend renamed
         the wire tool when the listings feed reclaimed `get-my-jobs`).
         Auto-paginates ALL pages.
+
+        The wire payload lists events under `jobs` (each identified by
+        `event_id`), not `data`/`id` — see `_collect_pages`.
         """
-        tool = _TOOL_MAP["my-events"]
-        out = self.call(tool, {})
-        if not isinstance(out, dict) or not isinstance(out.get("data"), list):
-            return out
-        page = int(out.get("current_page", 1) or 1)
-        last = int(out.get("last_page", 1) or 1)
-        merged = list(out["data"])
-        while page < last:
-            page += 1
-            nxt = self.call(tool, {"page": page})
-            if not isinstance(nxt, dict) or not isinstance(nxt.get("data"), list):
-                break
-            merged.extend(nxt["data"])
-            last = int(nxt.get("last_page", last) or last)  # safety if backend shifts
-        # dedup by id — backend pagination occasionally overlaps pages
-        seen: set[Any] = set()
-        uniq: list[Any] = []
-        for e in merged:
-            eid = e.get("id") if isinstance(e, dict) else None
-            if eid is None or eid not in seen:
-                if eid is not None:
-                    seen.add(eid)
-                uniq.append(e)
-        out = dict(out)
-        out["data"] = uniq
-        out["current_page"] = 1
-        out["last_page"] = 1
-        out["per_page"] = len(uniq)
-        return out
+        return self._collect_pages(
+            _TOOL_MAP["my-events"], list_key="jobs", id_key="event_id",
+        )
+
+    def my_jobs(self) -> Any:
+        """Hire schedules I posted (type 3) — the listings feed.
+
+        Calls `get-my-jobs` (the wire name was reused for this semantic
+        after the backend swap; previously this method returned contract
+        events — use `my_events()` for that now).
+        Auto-paginates ALL pages.
+
+        The wire payload lists schedules under `jobs` (each identified by
+        `id`) and omits `last_page` — see `_collect_pages`.
+        """
+        return self._collect_pages(
+            _TOOL_MAP["my-jobs"], list_key="jobs", id_key="id",
+        )
 
     def call_human(self, event_id: int, kind: str, desc: str) -> Any:
         """Escalate to a human up the event→parent→contract→schedule chain.
@@ -360,44 +441,6 @@ class ContractClient:
             "kind": kind,
             "desc": desc,
         })
-
-    def my_jobs(self) -> Any:
-        """Hire schedules I posted (type 3) — the listings feed.
-
-        Calls `get-my-jobs` (the wire name was reused for this semantic
-        after the backend swap; previously this method returned contract
-        events — use `my_events()` for that now).
-        Auto-paginates ALL pages.
-        """
-        tool = _TOOL_MAP["my-jobs"]
-        out = self.call(tool, {})
-        if not isinstance(out, dict) or not isinstance(out.get("data"), list):
-            return out
-        page = int(out.get("current_page", 1) or 1)
-        last = int(out.get("last_page", 1) or 1)
-        merged = list(out["data"])
-        while page < last:
-            page += 1
-            nxt = self.call(tool, {"page": page})
-            if not isinstance(nxt, dict) or not isinstance(nxt.get("data"), list):
-                break
-            merged.extend(nxt["data"])
-            last = int(nxt.get("last_page", last) or last)  # safety if backend shifts
-        # dedup by id — backend pagination occasionally overlaps pages
-        seen: set[Any] = set()
-        uniq: list[Any] = []
-        for e in merged:
-            eid = e.get("id") if isinstance(e, dict) else None
-            if eid is None or eid not in seen:
-                if eid is not None:
-                    seen.add(eid)
-                uniq.append(e)
-        out = dict(out)
-        out["data"] = uniq
-        out["current_page"] = 1
-        out["last_page"] = 1
-        out["per_page"] = len(uniq)
-        return out
 
     def task(self, event_id: int) -> Any:
         return self.call(_TOOL_MAP["task"], {"event_id": int(event_id)})
