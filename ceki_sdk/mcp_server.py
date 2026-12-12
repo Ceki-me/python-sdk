@@ -145,9 +145,16 @@ def build_server() -> FastMCP:
     async def browser_navigate(
         url: str,
         timeout: float = 30.0,
+        content: bool = True,
+        viewport_only: bool = False,
     ) -> dict[str, Any]:
-        """Navigate the active browser to a URL."""
-        result = await _require_browser().navigate(url, timeout=timeout)
+        """Navigate the active browser to a URL and return the loaded page as a
+        token-lean interaction graph — same ``nodes``/``compact`` shape as
+        ``browser_page``, so no second call is needed. Set ``content=False`` to
+        get only the navigation result."""
+        result = await _require_browser().navigate(
+            url, timeout=timeout, content=content, viewport_only=viewport_only,
+        )
         return dict(result or {})
 
     @mcp.tool()

@@ -478,15 +478,19 @@ async def _cmd_action(args: argparse.Namespace) -> None:
 
 
 async def _cmd_navigate(args: argparse.Namespace) -> None:
+    content = not getattr(args, "no_content", False)
+    viewport_only = getattr(args, "viewport_only", False)
     # Try daemon IPC
     try:
         ok, result = await _daemon_request("/navigate", {
             "session_id": args.session_id,
             "url": args.url,
             "human": _human_flag(args),
+            "content": content,
+            "viewport_only": viewport_only,
         })
         if ok:
-            _out({"ok": True})
+            _out(result)
             return
     except CekiError as e:
         _err(str(e), "daemon")
@@ -496,8 +500,13 @@ async def _cmd_navigate(args: argparse.Namespace) -> None:
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
-        await browser.navigate(args.url, human=_human_flag(args))
-        _out({"ok": True})
+        result = await browser.navigate(
+            args.url,
+            human=_human_flag(args),
+            content=content,
+            viewport_only=viewport_only,
+        )
+        _out(result)
     finally:
         if client._ws:
             await client.disconnect()
@@ -1609,11 +1618,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("session_id", help="Session ID")
     p_snap.add_argument("-o", "--output", required=True, help="Output PNG path")
 
-    p_nav = sub.add_parser("navigate", help="Navigate to URL")
+    p_nav = sub.add_parser("navigate", help="Navigate to URL and return the page graph")
     p_nav.add_argument("session_id", help="Session ID")
     p_nav.add_argument("url", help="URL to navigate to")
     p_nav.add_argument("--no-human", "--raw", action="store_true", dest="no_human",
                        help="Skip humanization for this call")
+    p_nav.add_argument("--no-content", action="store_true",
+                       help="Return only the navigation result, skip the zerodom graph")
+    p_nav.add_argument("--viewport-only", action="store_true",
+                       help="Drop graph nodes outside the viewport")
 
     p_page = sub.add_parser("page", help="Interaction graph of the page (zerodom)")
     p_page.add_argument("session_id", help="Session ID")

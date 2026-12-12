@@ -81,8 +81,11 @@ class TestBrowserHumanNone:
     async def test_navigate(self):
         b = _make_browser(human=None)
         b.send = AsyncMock(return_value={"frameId": "123"})
-        result = await b.navigate("https://example.com")
-        assert result == {"frameId": "123"}
+        # content=False — this pins the raw navigation round trip; the
+        # post-navigation page graph is covered in test_navigate_graph.py.
+        result = await b.navigate("https://example.com", content=False)
+        assert result["ok"] is True
+        assert result["frameId"] == "123"
 
 
 class TestBrowserHumanNatural:

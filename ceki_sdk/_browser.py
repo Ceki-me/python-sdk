@@ -388,7 +388,45 @@ class Browser:
             return None
         return self._humanizer
 
-    async def navigate(self, url: str, *, timeout: float = 30.0, human: bool | None = None) -> dict:
+    async def navigate(
+        self,
+        url: str,
+        *,
+        timeout: float = 30.0,
+        human: bool | None = None,
+        content: bool = True,
+        viewport_only: bool = False,
+    ) -> dict:
+        """Navigate the active tab, then return the page body as a zerodom graph.
+
+        ``Page.navigate`` only *starts* a navigation, so the raw HTML read right
+        after it is either the previous document or a half-built one. Waiting for
+        the new document and handing it to the same parser :meth:`page` uses
+        means a caller gets the page's actionable content in one call — no
+        second round trip, and no raw ``<html>/<head>`` boilerplate in the
+        result. Shape is identical to :meth:`page`: ``nodes`` + ``compact``,
+        plus ``url``/``frameId`` from the navigation itself.
+
+        Args:
+            url: Target URL.
+            timeout: CDP timeout in seconds.
+            human: Per-call humanization switch (``None`` = session default).
+            content: Parse the loaded page into the graph (default). ``False``
+                returns only the navigation result and skips the parse — handy
+                when several navigations run in a row.
+            viewport_only: Drop graph nodes outside the viewport.
+
+        Returns:
+            ``{"ok": True, "url": ..., "frameId": ..., "nodes": [...],
+            "compact": "...", "hidden_fields": [...]}``. If zerodom is missing
+            the navigation still succeeds and the result carries a ``warning``
+            instead of ``nodes``/``compact``.
+
+        Note:
+            Keys from the raw ``Page.navigate`` reply (``frameId``,
+            ``errorText``) keep their CDP spelling, as before — this method used
+            to return that reply verbatim.
+        """
         h = self._humanize_for_call(human)
         if h:
             await h.before("navigate")
@@ -397,7 +435,147 @@ class Browser:
         )
         if h:
             await h.after("navigate")
-        return result
+
+        result = result if isinstance(result, dict) else {}
+        nav: dict[str, Any] = {
+            "ok": True,
+            "url": result.get("url") or url,
+            "frameId": result.get("frameId"),
+        }
+        if result.get("errorText"):
+            nav["errorText"] = result["errorText"]
+        if not content:
+            return nav
+
+        await self._wait_for_load()
+        try:
+            graph = await self._graph_payload(
+                url=nav["url"], viewport_only=viewport_only, timeout=timeout,
+            )
+            return {**graph, **nav, "url": graph.get("url") or nav["url"]}
+        except Exception as exc:
+            # The page did load — a missing optional dependency or a page that
+            # blanks its body must never turn a successful navigation into an error.
+            return {**nav, "warning": str(exc)}
+
+    async def _wait_for_load(self, *, max_wait: float = 15.0) -> None:
+        """Wait for the document started by ``Page.navigate`` to finish loading.
+
+        ``Page.navigate`` returns as soon as Chrome accepts the navigation, and a
+        read at that moment can still see the *previous* document as
+        ``complete``. So a ``complete`` reading only counts once we have either
+        observed a non-complete state (the new document started) or seen it three
+        polls in a row (~450 ms of stability) — which covers both slow and
+        instant loads. Pages that never fire ``load`` (long-poll, SPA with a
+        hanging request) just hit the cap; the graph is best-effort either way.
+
+        The poll interval backs off from 150 ms to 500 ms: every poll is one
+        relay CDP command, and a flat 150 ms over the full 15 s would spend ~100
+        of the 500-per-minute command budget on a page that may never finish
+        loading.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
+        saw_loading = False
+        stable_complete = 0
+        interval = 0.15
+        while loop.time() < deadline:
+            await asyncio.sleep(interval)
+            interval = min(interval * 1.4, 0.5)
+            try:
+                value = await self._evaluate_value(
+                    "(function(){return {rs:document.readyState};})()", timeout=5.0,
+                )
+            except Exception:
+                # Execution context destroyed mid-navigation — the new document
+                # is on its way, which is exactly the "loading" signal we want.
+                saw_loading = True
+                continue
+            if not isinstance(value, dict) or value.get("rs") != "complete":
+                saw_loading = True
+                stable_complete = 0
+                continue
+            if saw_loading:
+                return
+            stable_complete += 1
+            if stable_complete >= 3:
+                return
+
+    async def _evaluate_value(self, expression: str, *, timeout: float = 30.0) -> Any:
+        """``Runtime.evaluate`` → the JS value (no CDP envelope), for small probes."""
+        resp = await self.send(
+            {
+                "method": "Runtime.evaluate",
+                "params": {"expression": expression, "returnByValue": True},
+            },
+            timeout=timeout,
+        )
+        return (resp.get("result") or {}).get("value")
+
+    async def _graph_payload(
+        self,
+        *,
+        url: str | None = None,
+        viewport_only: bool = False,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Live page → zerodom graph payload (``nodes``, ``compact``, url).
+
+        Shared by :meth:`page` and :meth:`navigate` so both return the exact same
+        shape. Raises if zerodom is missing or the page has no HTML.
+        """
+        if not _ZERODOM_AVAILABLE:  # pragma: no cover - env dependent
+            raise RuntimeError(
+                "page() requires the optional dependency `zerodom`: "
+                "pip install zerodom"
+            )
+        html = await self._outer_html(timeout=timeout)
+        graph = _parse_html(html, url=url or "about:blank", viewport_only=viewport_only)
+        compact = graph.to_compact_text()
+
+        # Full node list + metadata come from to_json() in zerodom 0.1.5
+        # (ref_map() is just {id: selector}). Parse defensively so a schema
+        # drift in zerodom can't break the whole method.
+        nodes: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+        try:
+            import json as _json
+
+            payload = _json.loads(graph.to_json())
+            meta = (payload.get("metadata") or {}) if isinstance(payload, dict) else {}
+            raw_nodes = payload.get("nodes") or []
+            for n in raw_nodes:
+                if isinstance(n, dict) and n.get("id"):
+                    nodes.append(
+                        {
+                            "id": n["id"],
+                            "type": n.get("type"),
+                            "role": n.get("role"),
+                            "label": n.get("label"),
+                            "selector": n.get("selector"),
+                            "action": n.get("action"),
+                            "href": n.get("href"),
+                        }
+                    )
+        except Exception:  # pragma: no cover - defensive
+            nodes = []
+
+        try:
+            import tiktoken
+
+            tokens = len(tiktoken.get_encoding("cl100k_base").encode(compact))
+        except Exception:  # pragma: no cover - tiktoken optional
+            tokens = None
+
+        return {
+            "ok": True,
+            "nodes": nodes,
+            "compact": compact,
+            "tokens": tokens,
+            "hidden_fields": getattr(graph, "hidden_fields", []),
+            "url": meta.get("url") or url or "about:blank",
+            "parsing_latency_ms": meta.get("parsing_latency_ms"),
+        }
 
     async def click(self, x: int | float, y: int | float, *, human: bool | None = None) -> None:
         h = self._humanize_for_call(human)
@@ -646,59 +824,9 @@ class Browser:
         Raises:
             RuntimeError: If zerodom is not installed or the page has no HTML.
         """
-        if not _ZERODOM_AVAILABLE:  # pragma: no cover - env dependent
-            raise RuntimeError(
-                "page() requires the optional dependency `zerodom`: "
-                "pip install zerodom"
-            )
-        html = await self._outer_html(timeout=timeout)
-        graph = _parse_html(html, url=url or "about:blank", viewport_only=viewport_only)
-        compact = graph.to_compact_text()
-
-        # Full node list + metadata come from to_json() in zerodom 0.1.5
-        # (ref_map() is just {id: selector}). Parse defensively so a schema
-        # drift in zerodom can't break the whole method.
-        nodes: list[dict[str, Any]] = []
-        meta: dict[str, Any] = {}
-        try:
-            import json as _json
-
-            payload = _json.loads(graph.to_json())
-            meta = (payload.get("metadata") or {}) if isinstance(payload, dict) else {}
-            raw_nodes = payload.get("nodes") or []
-            for n in raw_nodes:
-                if isinstance(n, dict) and n.get("id"):
-                    nodes.append(
-                        {
-                            "id": n["id"],
-                            "type": n.get("type"),
-                            "role": n.get("role"),
-                            "label": n.get("label"),
-                            "selector": n.get("selector"),
-                            "action": n.get("action"),
-                            "href": n.get("href"),
-                        }
-                    )
-        except Exception:  # pragma: no cover - defensive
-            nodes = []
-
-        try:
-            import tiktoken
-
-            tokens = len(tiktoken.get_encoding("cl100k_base").encode(compact))
-        except Exception:  # pragma: no cover - tiktoken optional
-            tokens = None
-
-        page_url = meta.get("url") or url or "about:blank"
-        return {
-            "ok": True,
-            "nodes": nodes,
-            "compact": compact,
-            "tokens": tokens,
-            "hidden_fields": getattr(graph, "hidden_fields", []),
-            "url": page_url,
-            "parsing_latency_ms": meta.get("parsing_latency_ms"),
-        }
+        return await self._graph_payload(
+            url=url, viewport_only=viewport_only, timeout=timeout,
+        )
 
     async def act(
         self,
