@@ -447,6 +447,39 @@ core SDK works without it; `page()`/`act()` raise a clear error until
 | `stop SID` | End a session |
 | `wait SID` | Block until the session ends |
 
+#### Daemon
+
+The CLI routes through a background daemon so sessions survive between
+commands. It is a long-lived process, so it keeps the SDK build it started
+with — upgrading the package does not reach it.
+
+| Command | Description |
+|---|---|
+| `daemon start` | Start the daemon (HTTP IPC on `127.0.0.1:18777`) |
+| `daemon stop` | Stop it |
+| `daemon restart` | Restart it, picking up the installed SDK version |
+| `daemon status` | Print the daemon's `version`, the CLI version, `stale`, and live `sessions` |
+
+After an upgrade the daemon is restarted automatically on the next `rent`:
+when the CLI finds a daemon running a different version, it checks `/health`
+for live sessions and restarts only when the daemon holds none. If sessions
+are in flight it warns and leaves the old build running — a rental is not
+interrupted by an upgrade. Set `CEKI_DAEMON_NO_AUTOUPDATE=1` to manage the
+daemon yourself.
+
+Both SDKs serve the same port and the same `/health` contract, so a restart
+preserves more than the version:
+
+- **Ownership.** A daemon only restarts if it declares `runtime: python`.
+  A daemon with no runtime field — including any JS build predating the field —
+  is left alone, because restarting it would replace a node daemon with a
+  python one on the same port. Use `daemon restart` to override deliberately.
+- **Identity.** The replacement inherits the old daemon's environment and
+  working directory (agent token, rent schedules, filters), read from the
+  process being replaced — never the shell that ran the command. If that
+  environment cannot be read, the restart is refused rather than silently
+  re-homing the daemon onto another account.
+
 #### Browser control
 
 | Command | Description |

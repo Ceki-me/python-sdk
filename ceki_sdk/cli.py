@@ -32,7 +32,13 @@ from ._state import (
     save_session,
     update_last_seen_ts,
 )
-from .daemon import DAEMON_HOST, PID_FILE, _health_ok, daemon_port, is_running
+from .daemon import DAEMON_HOST, PID_FILE, _health, _health_ok, daemon_port, is_running
+from ._daemon_sync import (
+    on_disk_version,
+    restart_daemon,
+    running_version,
+    sync_daemon_version,
+)
 
 
 def _out(data: Any) -> None:
@@ -236,10 +242,38 @@ def _cmd_daemon_status() -> int:
             except OSError:
                 pass
         port = daemon_port()
+        health = _health(port)
+        running = running_version(health)
+        wanted = on_disk_version()
+        sessions = (health or {}).get("sessions")
         print(f"daemon running (pid {pid}, {DAEMON_HOST}:{port})")
+        # A daemon older than v2.41.0 reports no version — say so rather than
+        # print a reassuring "up to date" it cannot back up.
+        print(f"  version:     {running or 'unknown (pre-2.41.0 build)'}")
+        print(f"  cli version: {wanted}")
+        print(f"  stale:       {running != wanted}")
+        print(f"  sessions:    {sessions if sessions is not None else 'unknown'}")
     else:
         print("daemon is not running")
     return 0
+
+
+def _cmd_daemon_restart() -> int:
+    """Restart the daemon so it picks up the installed SDK version.
+
+    Unconditional: the operator asked, so this honours live sessions too — the
+    automatic path is sync_daemon_version(), and that one refuses.
+    """
+    if restart_daemon():
+        health = _health(daemon_port())
+        print(f"daemon restarted (pid {(health or {}).get('pid', '?')}, "
+              f"version {running_version(health) or 'unknown'})")
+        return 0
+    print(
+        "daemon failed to restart (see /tmp/ceki-daemon.log)",
+        file=sys.stderr,
+    )
+    return 6
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
@@ -248,6 +282,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         return _cmd_daemon_start()
     if action == "stop":
         return _cmd_daemon_stop()
+    if action == "restart":
+        return _cmd_daemon_restart()
     if action == "status":
         return _cmd_daemon_status()
     print(f"unknown daemon action: {action}", file=sys.stderr)
@@ -291,6 +327,10 @@ async def _cmd_rent(args: argparse.Namespace) -> None:
     if not _ensure_daemon():
         # Daemon failed to start — fall through to one-shot fallback
         pass
+    else:
+        # An upgraded SDK leaves a stale daemon serving old code: bring it
+        # forward before routing anything through it. Refuses on live sessions.
+        sync_daemon_version()
 
     # Try daemon IPC
     fp_from = str(Path(args.fingerprint_from).resolve()) if args.fingerprint_from else None
@@ -2104,6 +2144,7 @@ def build_parser() -> argparse.ArgumentParser:
     dsub = p_daemon.add_subparsers(dest="daemon_action", required=True)
     dsub.add_parser("start", help="Start daemon (detached subprocess)")
     dsub.add_parser("stop", help="Stop daemon (SIGTERM)")
+    dsub.add_parser("restart", help="Restart daemon (picks up the installed SDK version)")
     dsub.add_parser("status", help="Check daemon status")
 
     # ── provider subcommand ───────────────────────────────────────────
