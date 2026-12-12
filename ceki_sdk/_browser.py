@@ -86,19 +86,41 @@ def _resolve_human(human) -> Humanizer | None:
     raise ValueError(f"Invalid human profile: {human!r}")
 
 
+def _unwrap_evaluate(resp: dict | None) -> dict:
+    """Unwrap a ``Runtime.evaluate`` reply to its ``{value, exceptionDetails}`` body.
+
+    Deployed extension versions differ in what they put on the wire: the plain
+    CDP shape (``{"result": {"value": ...}}``) and a P2P DataChannel variant that
+    wraps the SW response one level deeper
+    (``{"result": {"result": {"value": ...}}}``). Reading only the first form
+    silently yields ``None`` on the second — the bug that made a failed
+    navigation indistinguishable from a successful one.
+    """
+    if not isinstance(resp, dict):
+        return {}
+    first = resp.get("result")
+    # No `result` key at all: some extension paths already hand back the body.
+    if not isinstance(first, dict):
+        return resp
+    nested = first.get("result")
+    if isinstance(nested, dict):
+        return nested
+    return first
+
+
 def _unwrap_screenshot_data(resp: Any) -> str:
     """Extract the base64 screenshot payload from a captureScreenshot response.
 
-    Some extension versions wrap the Page.captureScreenshot result as
-    ``{"result": {"data": ...}}`` instead of the flat ``{"data": ...}`` shape.
-    Handle both so a screenshot never silently degrades to empty bytes.
+    Handles every envelope the deployed extensions put on the wire: the flat
+    ``{"data": ...}``, ``{"result": {"data": ...}}`` and the P2P DataChannel
+    variant that nests one level deeper (``{"result": {"result": {"data"}}}``).
+    Going through :func:`_unwrap_evaluate` keeps this in step with every other
+    CDP reader, so a screenshot can never silently degrade to empty bytes.
     """
-    if isinstance(resp, dict):
-        nested = resp.get("result")
-        if isinstance(nested, dict) and isinstance(nested.get("data"), str):
-            return nested["data"]
-        return resp.get("data", "")
-    return ""
+    if not isinstance(resp, dict):
+        return ""
+    data = _unwrap_evaluate(resp).get("data")
+    return data if isinstance(data, str) else ""
 
 
 class Browser:
@@ -1703,28 +1725,6 @@ def _diff_compact(before: str, after: str) -> str:
     if not body:
         return ""
     return "\n".join(body)
-
-
-def _unwrap_evaluate(resp: dict | None) -> dict:
-    """Unwrap a ``Runtime.evaluate`` reply to its ``{value, exceptionDetails}`` body.
-
-    Deployed extension versions differ in what they put on the wire: the plain
-    CDP shape (``{"result": {"value": ...}}``) and a P2P DataChannel variant that
-    wraps the SW response one level deeper
-    (``{"result": {"result": {"value": ...}}}``). Reading only the first form
-    silently yields ``None`` on the second — the bug that made a failed
-    navigation indistinguishable from a successful one.
-    """
-    if not isinstance(resp, dict):
-        return {}
-    first = resp.get("result")
-    # No `result` key at all: some extension paths already hand back the body.
-    if not isinstance(first, dict):
-        return resp
-    nested = first.get("result")
-    if isinstance(nested, dict):
-        return nested
-    return first
 
 
 async def _current_location(browser: "Browser", timeout: float = 30.0) -> str:

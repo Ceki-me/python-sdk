@@ -126,6 +126,31 @@ def test_unwrap_screenshot_data_flat_and_nested_equal():
     assert _unwrap_screenshot_data("not a dict") == ""
 
 
+def test_unwrap_screenshot_data_reads_the_deep_p2p_envelope():
+    """The P2P DataChannel variant nests the SW reply one level deeper.
+
+    The private helper used to know only the flat and single-nested shapes, so
+    on that path the screenshot silently came back as empty bytes.
+    """
+    from ceki_sdk._browser import _unwrap_screenshot_data
+
+    deep = {"result": {"result": {"data": "AAAA"}}}
+    assert _unwrap_screenshot_data(deep) == "AAAA"
+    assert _unwrap_screenshot_data({"result": {"result": {"data": 123}}}) == ""
+    assert _unwrap_screenshot_data({"result": {"result": {}}}) == ""
+
+
+async def test_screenshot_png_on_the_deep_p2p_envelope(browser: Browser):
+    from ceki_sdk._browser import _unwrap_screenshot_data
+
+    raw = b"\x89PNG_P2P"
+    nested = {"result": {"result": {"data": base64.b64encode(raw).decode()}}}
+    # The helper and the method must agree on this envelope.
+    assert _unwrap_screenshot_data(nested) == base64.b64encode(raw).decode()
+    browser.send = AsyncMock(return_value=nested)
+    assert await browser.screenshot(format="png") == raw
+
+
 async def test_screenshot_base64_double_nested_unwraps(browser: Browser):
     browser.send = AsyncMock(return_value={"result": {"data": "AAAA"}})
     result = await browser.screenshot(format="base64")
