@@ -324,7 +324,8 @@ The CLI equivalent is `--no-human` / `--raw` on `type`, `click`, `scroll`, `navi
 ### High-level methods
 
 ```python
-await browser.navigate("https://example.com")
+graph = await browser.navigate("https://example.com")  # returns the page graph
+await browser.navigate("https://example.com", content=False)  # navigation only
 await browser.click(100, 200)
 await browser.type("Hello, world!")  # Ships one Ceki.typeText command; extension fans it out per-char with human delays. Long text no longer trips the relay command cap.
 await browser.scroll(delta_y=-300)
@@ -402,15 +403,34 @@ from ceki_sdk import connect
 
 client = await connect("ag_...")
 await client.rent(schedule_id=SCHEDULE)
-g = await browser.page()                 # interaction graph
+g = await browser.navigate("https://news.ycombinator.com")  # same graph, one call
+print(g["compact"])                      # "[01] a 'Hacker News' ..."
+print(g["nodes"])                        # [{id, type, label, selector, action, href}, ...]
+
 await browser.act("fill[02]:crypto")     # type into search
 await browser.act("click[03]")           # submit search
 diff = (await browser.act("click[04]")).get("diff")
+
+later = await browser.page()             # re-read the graph any time
 ```
+
+``navigate()`` waits for the new document before parsing and returns ``nodes`` +
+``compact`` — the page's actionable body, not the raw ``<html>/<head>`` markup.
+It resolves after ``Page.navigate`` only *starts* loading, so reading straight
+away would otherwise hand back the previous document. Pass ``content=False`` to
+skip the parse when you are navigating in a loop.
+
+``ok`` tells you whether the page actually loaded: a navigation that fails with
+``net::ERR_NAME_NOT_RESOLVED`` still resolves, so it is reported as
+``{"ok": False, "errorText": ...}`` (and the error page is not parsed). ``url``
+is the tab's real location **after redirects** — ``http://wikipedia.org/``
+reports ``https://www.wikipedia.org/`` — so the graph and the url always
+describe the same document.
 
 The zerodom parser (`zerodom[>=0.1.5]`) is an **optional** dependency — the
 core SDK works without it; `page()`/`act()` raise a clear error until
-`pip install 'ceki-sdk[dom]'`.
+`pip install 'ceki-sdk[dom]'`, and `navigate()` returns
+`{ok, url, frameId, warning}` instead of the graph.
 
 ### Commands
 
@@ -431,7 +451,7 @@ core SDK works without it; `page()`/`act()` raise a clear error until
 
 | Command | Description |
 |---|---|
-| `navigate SID URL [--no-human\|--raw]` | Open URL (humanized by default; `--no-human` skips pre/post delays) |
+| `navigate SID URL [--no-human\|--raw] [--no-content] [--viewport-only]` | Open URL and print the page graph (humanized by default; `--no-human` skips pre/post delays, `--no-content` skips the graph) |
 | `click SID X Y [--no-human\|--raw]` | Click at viewport coordinates (mousemove trail ON by default; `--no-human` for direct jump) |
 | `type SID TEXT [--selector CSS] [--no-human\|--raw]` | Type text (humanized by default; `--no-human` for flat keystrokes) |
 | `scroll SID X Y DY [--no-human\|--raw]` | Scroll from (X, Y) by `DY` pixels (eased by default; `--no-human` for raw CDP wheel) |

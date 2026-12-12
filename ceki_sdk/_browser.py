@@ -86,19 +86,41 @@ def _resolve_human(human) -> Humanizer | None:
     raise ValueError(f"Invalid human profile: {human!r}")
 
 
+def _unwrap_evaluate(resp: dict | None) -> dict:
+    """Unwrap a ``Runtime.evaluate`` reply to its ``{value, exceptionDetails}`` body.
+
+    Deployed extension versions differ in what they put on the wire: the plain
+    CDP shape (``{"result": {"value": ...}}``) and a P2P DataChannel variant that
+    wraps the SW response one level deeper
+    (``{"result": {"result": {"value": ...}}}``). Reading only the first form
+    silently yields ``None`` on the second — the bug that made a failed
+    navigation indistinguishable from a successful one.
+    """
+    if not isinstance(resp, dict):
+        return {}
+    first = resp.get("result")
+    # No `result` key at all: some extension paths already hand back the body.
+    if not isinstance(first, dict):
+        return resp
+    nested = first.get("result")
+    if isinstance(nested, dict):
+        return nested
+    return first
+
+
 def _unwrap_screenshot_data(resp: Any) -> str:
     """Extract the base64 screenshot payload from a captureScreenshot response.
 
-    Some extension versions wrap the Page.captureScreenshot result as
-    ``{"result": {"data": ...}}`` instead of the flat ``{"data": ...}`` shape.
-    Handle both so a screenshot never silently degrades to empty bytes.
+    Handles every envelope the deployed extensions put on the wire: the flat
+    ``{"data": ...}``, ``{"result": {"data": ...}}`` and the P2P DataChannel
+    variant that nests one level deeper (``{"result": {"result": {"data"}}}``).
+    Going through :func:`_unwrap_evaluate` keeps this in step with every other
+    CDP reader, so a screenshot can never silently degrade to empty bytes.
     """
-    if isinstance(resp, dict):
-        nested = resp.get("result")
-        if isinstance(nested, dict) and isinstance(nested.get("data"), str):
-            return nested["data"]
-        return resp.get("data", "")
-    return ""
+    if not isinstance(resp, dict):
+        return ""
+    data = _unwrap_evaluate(resp).get("data")
+    return data if isinstance(data, str) else ""
 
 
 class Browser:
@@ -388,7 +410,55 @@ class Browser:
             return None
         return self._humanizer
 
-    async def navigate(self, url: str, *, timeout: float = 30.0, human: bool | None = None) -> dict:
+    async def navigate(
+        self,
+        url: str,
+        *,
+        timeout: float = 30.0,
+        human: bool | None = None,
+        content: bool = True,
+        viewport_only: bool = False,
+    ) -> dict:
+        """Navigate the active tab, then return the page body as a zerodom graph.
+
+        ``Page.navigate`` only *starts* a navigation, so the raw HTML read right
+        after it is either the previous document or a half-built one. Waiting for
+        the new document and handing it to the same parser :meth:`page` uses
+        means a caller gets the page's actionable content in one call — no
+        second round trip, and no raw ``<html>/<head>`` boilerplate in the
+        result. Shape is identical to :meth:`page`: ``nodes`` + ``compact``,
+        plus ``url``/``frameId`` from the navigation itself.
+
+        ``ok`` reports whether the navigation actually landed: ``Page.navigate``
+        can fail with ``errorText`` (``net::ERR_NAME_NOT_RESOLVED``) while still
+        resolving, and a failed navigation leaves the tab on
+        ``chrome-error://chromewebdata/``. Both are checked, so ``ok: False``
+        always means the requested page did not load. ``url`` is the document's
+        real ``location.href`` after redirects, not the URL that was asked for —
+        a ``http://wikipedia.org/`` request lands on
+        ``https://www.wikipedia.org/``, and downstream parsing depends on
+        knowing which one the graph describes.
+
+        Args:
+            url: Target URL.
+            timeout: CDP timeout in seconds.
+            human: Per-call humanization switch (``None`` = session default).
+            content: Parse the loaded page into the graph (default). ``False``
+                returns only the navigation result and skips the parse — handy
+                when several navigations run in a row.
+            viewport_only: Drop graph nodes outside the viewport.
+
+        Returns:
+            ``{"ok": True, "url": ..., "frameId": ..., "nodes": [...],
+            "compact": "...", "hidden_fields": [...]}``. If zerodom is missing
+            the navigation still succeeds and the result carries a ``warning``
+            instead of ``nodes``/``compact``.
+
+        Note:
+            Keys from the raw ``Page.navigate`` reply (``frameId``,
+            ``errorText``) keep their CDP spelling, as before — this method used
+            to return that reply verbatim.
+        """
         h = self._humanize_for_call(human)
         if h:
             await h.before("navigate")
@@ -397,7 +467,163 @@ class Browser:
         )
         if h:
             await h.after("navigate")
-        return result
+
+        # The P2P DataChannel path nests the SW reply one level deeper here too.
+        result = _unwrap_evaluate(result if isinstance(result, dict) else {})
+        nav: dict[str, Any] = {
+            "ok": not result.get("errorText"),
+            "frameId": result.get("frameId"),
+        }
+        if result.get("errorText"):
+            nav["errorText"] = result["errorText"]
+
+        # content=False buys the old cheap round trip — no load wait, no parse.
+        if not content:
+            nav["url"] = result.get("url") or url
+            return nav
+
+        # The tab's real location, after redirects. Chrome leaves it on
+        # chrome-error://chromewebdata/ when the navigation failed.
+        await self._wait_for_load()
+        landed_url = await _current_location(self, timeout=timeout)
+        is_error_page = landed_url.startswith("chrome-error://")
+        if is_error_page:
+            nav["ok"] = False
+
+        nav["url"] = landed_url or result.get("url") or url
+        if is_error_page:
+            return nav
+
+        try:
+            graph = await self._graph_payload(
+                url=nav["url"], viewport_only=viewport_only, timeout=timeout,
+            )
+            # nav must win: it carries the live location.href, while the graph's
+            # url is whatever was passed in for the parse header.
+            return {**graph, **nav}
+        except Exception as exc:
+            # The page did load — a missing optional dependency or a page that
+            # blanks its body must never turn a successful navigation into an error.
+            return {**nav, "warning": str(exc)}
+
+    async def _wait_for_load(self, *, max_wait: float = 15.0) -> None:
+        """Wait for the document started by ``Page.navigate`` to finish loading.
+
+        ``Page.navigate`` returns as soon as Chrome accepts the navigation, and a
+        read at that moment can still see the *previous* document as
+        ``complete``. So a ``complete`` reading only counts once we have either
+        observed a non-complete state (the new document started) or seen it three
+        polls in a row (~450 ms of stability) — which covers both slow and
+        instant loads. Pages that never fire ``load`` (long-poll, SPA with a
+        hanging request) just hit the cap; the graph is best-effort either way.
+
+        The poll interval backs off from 150 ms to 500 ms: every poll is one
+        relay CDP command, and a flat 150 ms over the full 15 s would spend ~100
+        of the 500-per-minute command budget on a page that may never finish
+        loading.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
+        saw_loading = False
+        stable_complete = 0
+        interval = 0.15
+        while loop.time() < deadline:
+            await asyncio.sleep(interval)
+            interval = min(interval * 1.4, 0.5)
+            try:
+                value = await self._evaluate_value(
+                    "(function(){return {rs:document.readyState};})()", timeout=5.0,
+                )
+            except Exception:
+                # Execution context destroyed mid-navigation — the new document
+                # is on its way, which is exactly the "loading" signal we want.
+                saw_loading = True
+                continue
+            if not isinstance(value, dict) or value.get("rs") != "complete":
+                saw_loading = True
+                stable_complete = 0
+                continue
+            if saw_loading:
+                return
+            stable_complete += 1
+            if stable_complete >= 3:
+                return
+
+    async def _evaluate_value(self, expression: str, *, timeout: float = 30.0) -> Any:
+        """``Runtime.evaluate`` → the JS value (no CDP envelope), for small probes."""
+        resp = await self.send(
+            {
+                "method": "Runtime.evaluate",
+                "params": {"expression": expression, "returnByValue": True},
+            },
+            timeout=timeout,
+        )
+        return _unwrap_evaluate(resp).get("value")
+
+    async def _graph_payload(
+        self,
+        *,
+        url: str | None = None,
+        viewport_only: bool = False,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Live page → zerodom graph payload (``nodes``, ``compact``, url).
+
+        Shared by :meth:`page` and :meth:`navigate` so both return the exact same
+        shape. Raises if zerodom is missing or the page has no HTML.
+        """
+        if not _ZERODOM_AVAILABLE:  # pragma: no cover - env dependent
+            raise RuntimeError(
+                "page() requires the optional dependency `zerodom`: "
+                "pip install zerodom"
+            )
+        html = await self._outer_html(timeout=timeout)
+        graph = _parse_html(html, url=url or "about:blank", viewport_only=viewport_only)
+        compact = graph.to_compact_text()
+
+        # Full node list + metadata come from to_json() in zerodom 0.1.5
+        # (ref_map() is just {id: selector}). Parse defensively so a schema
+        # drift in zerodom can't break the whole method.
+        nodes: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+        try:
+            import json as _json
+
+            payload = _json.loads(graph.to_json())
+            meta = (payload.get("metadata") or {}) if isinstance(payload, dict) else {}
+            raw_nodes = payload.get("nodes") or []
+            for n in raw_nodes:
+                if isinstance(n, dict) and n.get("id"):
+                    nodes.append(
+                        {
+                            "id": n["id"],
+                            "type": n.get("type"),
+                            "role": n.get("role"),
+                            "label": n.get("label"),
+                            "selector": n.get("selector"),
+                            "action": n.get("action"),
+                            "href": n.get("href"),
+                        }
+                    )
+        except Exception:  # pragma: no cover - defensive
+            nodes = []
+
+        try:
+            import tiktoken
+
+            tokens = len(tiktoken.get_encoding("cl100k_base").encode(compact))
+        except Exception:  # pragma: no cover - tiktoken optional
+            tokens = None
+
+        return {
+            "ok": True,
+            "nodes": nodes,
+            "compact": compact,
+            "tokens": tokens,
+            "hidden_fields": getattr(graph, "hidden_fields", []),
+            "url": meta.get("url") or url or "about:blank",
+            "parsing_latency_ms": meta.get("parsing_latency_ms"),
+        }
 
     async def click(self, x: int | float, y: int | float, *, human: bool | None = None) -> None:
         h = self._humanize_for_call(human)
@@ -612,7 +838,7 @@ class Browser:
             },
             timeout=timeout,
         )
-        value = (resp.get("result") or {}).get("value")
+        value = _unwrap_evaluate(resp).get("value")
         if not isinstance(value, str) or not value:
             raise RuntimeError("page: Runtime.evaluate returned no outerHTML")
         return value
@@ -646,59 +872,9 @@ class Browser:
         Raises:
             RuntimeError: If zerodom is not installed or the page has no HTML.
         """
-        if not _ZERODOM_AVAILABLE:  # pragma: no cover - env dependent
-            raise RuntimeError(
-                "page() requires the optional dependency `zerodom`: "
-                "pip install zerodom"
-            )
-        html = await self._outer_html(timeout=timeout)
-        graph = _parse_html(html, url=url or "about:blank", viewport_only=viewport_only)
-        compact = graph.to_compact_text()
-
-        # Full node list + metadata come from to_json() in zerodom 0.1.5
-        # (ref_map() is just {id: selector}). Parse defensively so a schema
-        # drift in zerodom can't break the whole method.
-        nodes: list[dict[str, Any]] = []
-        meta: dict[str, Any] = {}
-        try:
-            import json as _json
-
-            payload = _json.loads(graph.to_json())
-            meta = (payload.get("metadata") or {}) if isinstance(payload, dict) else {}
-            raw_nodes = payload.get("nodes") or []
-            for n in raw_nodes:
-                if isinstance(n, dict) and n.get("id"):
-                    nodes.append(
-                        {
-                            "id": n["id"],
-                            "type": n.get("type"),
-                            "role": n.get("role"),
-                            "label": n.get("label"),
-                            "selector": n.get("selector"),
-                            "action": n.get("action"),
-                            "href": n.get("href"),
-                        }
-                    )
-        except Exception:  # pragma: no cover - defensive
-            nodes = []
-
-        try:
-            import tiktoken
-
-            tokens = len(tiktoken.get_encoding("cl100k_base").encode(compact))
-        except Exception:  # pragma: no cover - tiktoken optional
-            tokens = None
-
-        page_url = meta.get("url") or url or "about:blank"
-        return {
-            "ok": True,
-            "nodes": nodes,
-            "compact": compact,
-            "tokens": tokens,
-            "hidden_fields": getattr(graph, "hidden_fields", []),
-            "url": page_url,
-            "parsing_latency_ms": meta.get("parsing_latency_ms"),
-        }
+        return await self._graph_payload(
+            url=url, viewport_only=viewport_only, timeout=timeout,
+        )
 
     async def act(
         self,
@@ -815,10 +991,12 @@ class Browser:
                 },
                 timeout=timeout,
             )
-            exc = (resp.get("exceptionDetails") or {}).get("exception")
+            body = _unwrap_evaluate(resp)
+            exc = body.get("exceptionDetails") or (resp.get("exceptionDetails") or {})
+            exc = (exc or {}).get("exception")
             if exc:
                 raise RuntimeError(f"act: JS error on {node!r}: {exc}")
-            result = (resp.get("result") or {}).get("value")
+            result = body.get("value")
             if isinstance(result, dict) and result.get("ok") is False:
                 raise RuntimeError(f"act: could not act on {node!r}: {result.get('error')}")
 
@@ -1007,7 +1185,7 @@ class Browser:
                 "returnByValue": True,
             },
         })
-        selection = (result.get("result") or {}).get("value") or ""
+        selection = _unwrap_evaluate(result).get("value") or ""
         await self._dispatch_hotkey("c", "KeyC")
         return selection
 
@@ -1562,7 +1740,7 @@ async def _current_location(browser: "Browser", timeout: float = 30.0) -> str:
             },
             timeout=timeout,
         )
-        value = (resp.get("result") or {}).get("value")
+        value = _unwrap_evaluate(resp).get("value")
         return value if isinstance(value, str) else ""
     except Exception:  # pragma: no cover - best-effort
         return ""

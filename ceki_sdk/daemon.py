@@ -164,9 +164,13 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
 
     async def _handle_rent(self, params: dict) -> dict:
         """``POST /rent`` — rent a new browser session."""
-        api_key = params.get("api_key") or os.environ.get("CEKI_API_KEY")
+        api_key = (
+            params.get("api_key")
+            or os.environ.get("CEKI_AGENT_TOKEN")
+            or os.environ.get("CEKI_API_KEY")
+        )
         if not api_key:
-            raise ValueError("CEKI_API_KEY not set")
+            raise ValueError("neither CEKI_AGENT_TOKEN nor CEKI_API_KEY is set")
         schedule = params.get("schedule")
         subscription_id = params.get("subscription_id")
         if not schedule and not subscription_id:
@@ -242,10 +246,15 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
             "vault_session_id": getattr(browser, "_vault_session_id", None),
         }
 
-    async def _handle_navigate(self, params: dict) -> None:
+    async def _handle_navigate(self, params: dict) -> dict:
         browser = await self._resolve_browser(params)
         human = params.get("human")  # None → use default, False → raw
-        await browser.navigate(params["url"], human=human)
+        return await browser.navigate(
+            params["url"],
+            human=human,
+            content=params.get("content", True) is not False,
+            viewport_only=bool(params.get("viewport_only", False)),
+        )
 
     async def _handle_click(self, params: dict) -> None:
         browser = await self._resolve_browser(params)

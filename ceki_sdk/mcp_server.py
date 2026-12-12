@@ -5,7 +5,7 @@ Code, Cline, Cursor) can drive a real browser without writing CDP code.
 Each tool is a thin wrapper over the existing SDK methods — no new browser
 logic lives here.
 
-Run with: ``ceki mcp`` (env: CEKI_API_KEY / CEKI_TOKEN).
+Run with: ``ceki mcp`` (env: CEKI_AGENT_TOKEN / CEKI_API_KEY / CEKI_TOKEN).
 """
 
 from __future__ import annotations
@@ -32,10 +32,15 @@ _browser: Any | None = None
 
 
 def _resolve_api_key() -> str:
-    key = os.environ.get("CEKI_API_KEY") or os.environ.get("CEKI_TOKEN")
+    key = (
+        os.environ.get("CEKI_AGENT_TOKEN")
+        or os.environ.get("CEKI_API_KEY")
+        or os.environ.get("CEKI_TOKEN")
+    )
     if not key:
         raise RuntimeError(
-            "CEKI_API_KEY (or CEKI_TOKEN) not set — MCP server cannot authenticate"
+            "CEKI_AGENT_TOKEN (or CEKI_API_KEY / CEKI_TOKEN) not set — "
+            "MCP server cannot authenticate"
         )
     return key
 
@@ -145,9 +150,16 @@ def build_server() -> FastMCP:
     async def browser_navigate(
         url: str,
         timeout: float = 30.0,
+        content: bool = True,
+        viewport_only: bool = False,
     ) -> dict[str, Any]:
-        """Navigate the active browser to a URL."""
-        result = await _require_browser().navigate(url, timeout=timeout)
+        """Navigate the active browser to a URL and return the loaded page as a
+        token-lean interaction graph — same ``nodes``/``compact`` shape as
+        ``browser_page``, so no second call is needed. Set ``content=False`` to
+        get only the navigation result."""
+        result = await _require_browser().navigate(
+            url, timeout=timeout, content=content, viewport_only=viewport_only,
+        )
         return dict(result or {})
 
     @mcp.tool()
