@@ -342,7 +342,12 @@ def test_search_filter_parsing():
 
 
 def test_missing_api_key_exits_2():
-    env = {k: v for k, v in __import__("os").environ.items() if k != "CEKI_API_KEY"}
+    # Both names must be absent — the CLI reads CEKI_AGENT_TOKEN first, so a
+    # host that exports it (agents do) would otherwise rent for real.
+    env = {
+        k: v for k, v in __import__("os").environ.items()
+        if k not in ("CEKI_API_KEY", "CEKI_AGENT_TOKEN")
+    }
     result = subprocess.run(
         [sys.executable, "-m", "ceki_sdk.cli", "rent", "--schedule", "1"],
         capture_output=True,

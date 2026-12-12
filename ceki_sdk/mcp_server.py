@@ -5,7 +5,7 @@ Code, Cline, Cursor) can drive a real browser without writing CDP code.
 Each tool is a thin wrapper over the existing SDK methods — no new browser
 logic lives here.
 
-Run with: ``ceki mcp`` (env: CEKI_API_KEY / CEKI_TOKEN).
+Run with: ``ceki mcp`` (env: CEKI_AGENT_TOKEN / CEKI_API_KEY / CEKI_TOKEN).
 """
 
 from __future__ import annotations
@@ -32,10 +32,15 @@ _browser: Any | None = None
 
 
 def _resolve_api_key() -> str:
-    key = os.environ.get("CEKI_API_KEY") or os.environ.get("CEKI_TOKEN")
+    key = (
+        os.environ.get("CEKI_AGENT_TOKEN")
+        or os.environ.get("CEKI_API_KEY")
+        or os.environ.get("CEKI_TOKEN")
+    )
     if not key:
         raise RuntimeError(
-            "CEKI_API_KEY (or CEKI_TOKEN) not set — MCP server cannot authenticate"
+            "CEKI_AGENT_TOKEN (or CEKI_API_KEY / CEKI_TOKEN) not set — "
+            "MCP server cannot authenticate"
         )
     return key
 

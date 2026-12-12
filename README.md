@@ -420,6 +420,13 @@ It resolves after ``Page.navigate`` only *starts* loading, so reading straight
 away would otherwise hand back the previous document. Pass ``content=False`` to
 skip the parse when you are navigating in a loop.
 
+``ok`` tells you whether the page actually loaded: a navigation that fails with
+``net::ERR_NAME_NOT_RESOLVED`` still resolves, so it is reported as
+``{"ok": False, "errorText": ...}`` (and the error page is not parsed). ``url``
+is the tab's real location **after redirects** — ``http://wikipedia.org/``
+reports ``https://www.wikipedia.org/`` — so the graph and the url always
+describe the same document.
+
 The zerodom parser (`zerodom[>=0.1.5]`) is an **optional** dependency — the
 core SDK works without it; `page()`/`act()` raise a clear error until
 `pip install 'ceki-sdk[dom]'`, and `navigate()` returns

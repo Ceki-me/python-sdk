@@ -23,9 +23,17 @@ PAGE_HTML = (
 
 
 class _FakeGraph:
-    """Stand-in for zerodom's InteractionGraph."""
+    """Stand-in for zerodom's InteractionGraph.
+
+    Like the real parser, it echoes the URL it was asked to parse into both the
+    metadata and the ``PAGE:`` header — that is how the graph describes the
+    document the caller navigated to.
+    """
 
     hidden_fields: list = []
+
+    def __init__(self, url: str = "https://example.com/") -> None:
+        self._url = url
 
     def to_json(self) -> str:
         return json.dumps({
@@ -35,11 +43,11 @@ class _FakeGraph:
                 {"id": "node_02", "type": "button", "role": "button", "label": "Search",
                  "selector": "body > button", "action": "click", "href": None},
             ],
-            "metadata": {"url": "https://example.com/", "parsing_latency_ms": 4},
+            "metadata": {"url": self._url, "parsing_latency_ms": 4},
         })
 
     def to_compact_text(self) -> str:
-        return "PAGE: Example | https://example.com/\n[01] a 'Home'\n[02] button 'Search'"
+        return f"PAGE: Example | {self._url}\n[01] a 'Home'\n[02] button 'Search'"
 
 
 def _make_browser(human=None) -> Browser:
@@ -85,7 +93,11 @@ def _scripted_send(ready_states=("loading", "complete"), html=PAGE_HTML):
 def _fake_zerodom(monkeypatch):
     """Stub the optional zerodom parser for the whole module."""
     monkeypatch.setattr(_browser_mod, "_ZERODOM_AVAILABLE", True)
-    monkeypatch.setattr(_browser_mod, "_parse_html", lambda *a, **kw: _FakeGraph(), raising=False)
+    monkeypatch.setattr(
+        _browser_mod, "_parse_html",
+        lambda html, url=None, **kw: _FakeGraph(url or "about:blank"),
+        raising=False,
+    )
 
 
 @pytest.mark.asyncio
@@ -171,8 +183,12 @@ async def test_page_and_navigate_share_the_same_shape(monkeypatch):
 
     assert set(page) == {"ok", "nodes", "compact", "tokens", "hidden_fields",
                          "url", "parsing_latency_ms"}
-    for key in ("nodes", "compact", "url"):
-        assert nav[key] == page[key]
+    # Same node list and same graph shape. url/compact differ by design:
+    # navigate() knows the live location, page() parses with about:blank.
+    assert nav["nodes"] == page["nodes"]
+    assert set(nav) >= set(page)
+    assert nav["url"] == "https://example.com/"
+    assert "https://example.com/" in nav["compact"]
 
 
 @pytest.mark.asyncio
@@ -221,3 +237,142 @@ async def test_daemon_navigate_passes_content_flags():
         "https://example.com/", human=False, content=False, viewport_only=True,
     )
     assert result == {"ok": True}
+
+
+# ── QA follow-up: ok / redirect url / nested P2P envelope ────────────────
+
+
+def _responder(navigate=None, ready="complete", href="https://example.com/",
+               html=PAGE_HTML, nested=False):
+    """Scripted send() whose replies can be shaped per bug under test.
+
+    ``nested=True`` reproduces the P2P DataChannel envelope, where the SW reply
+    arrives one level deeper: ``{"result": {"result": {value}}}`` rather than
+    the plain CDP ``{"result": {value}}``.
+    """
+    nav_reply = {"url": "https://example.com/", "frameId": "F1"} if navigate is None else navigate
+
+    def envelope(body):
+        return {"result": {"result": body}} if nested else {"result": body}
+
+    async def send(cdp, *, timeout=60.0):
+        method = cdp.get("method")
+        if method == "Page.navigate":
+            return envelope(nav_reply)
+        if method == "Runtime.evaluate":
+            expr = cdp["params"]["expression"]
+            if "readyState" in expr:
+                return envelope({"value": {"rs": ready}})
+            if "location.href" in expr:
+                return envelope({"value": href})
+            if "outerHTML" in expr:
+                return envelope({"value": html})
+        return {}
+
+    return send
+
+
+@pytest.mark.asyncio
+async def test_navigate_reports_failure_and_the_error_page():
+    b = _make_browser()
+    b.send = _responder(
+        navigate={"errorText": "net::ERR_NAME_NOT_RESOLVED", "frameId": "F1"},
+        href="chrome-error://chromewebdata/",
+    )
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        result = await b.navigate("https://no-such-host.invalid/")
+
+    assert result["ok"] is False
+    assert result["errorText"] == "net::ERR_NAME_NOT_RESOLVED"
+    # The tab's real location — not the URL that was requested.
+    assert result["url"] == "chrome-error://chromewebdata/"
+    # Nothing to parse on a browser error page.
+    assert "nodes" not in result
+
+
+@pytest.mark.asyncio
+async def test_navigate_fails_when_chrome_reports_no_errortext():
+    # Some providers drop errorText; landing on chrome-error:// is proof enough.
+    b = _make_browser()
+    b.send = _responder(navigate={"frameId": "F1"}, href="chrome-error://chromewebdata/")
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        result = await b.navigate("https://no-such-host.invalid/")
+    assert result["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_navigate_url_is_the_post_redirect_location():
+    b = _make_browser()
+    b.send = _responder(
+        navigate={"url": "http://wikipedia.org/", "frameId": "F1"},
+        href="https://www.wikipedia.org/",
+    )
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        result = await b.navigate("http://wikipedia.org/")
+
+    assert result["ok"] is True
+    assert result["url"] == "https://www.wikipedia.org/"
+    # The graph has to describe the document the URL points at.
+    assert result["compact"].startswith("PAGE: Example | https://www.wikipedia.org/")
+
+
+@pytest.mark.asyncio
+async def test_navigate_tolerates_the_nested_p2p_envelope():
+    b = _make_browser()
+    b.send = _responder(nested=True)
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        result = await b.navigate("https://example.com/")
+
+    assert result["ok"] is True
+    assert result["frameId"] == "F1"
+    assert result["url"] == "https://example.com/"
+    assert "Search" in result["compact"]
+
+
+@pytest.mark.asyncio
+async def test_navigate_keeps_error_details_on_the_nested_envelope():
+    b = _make_browser()
+    b.send = _responder(
+        navigate={"errorText": "net::ERR_NAME_NOT_RESOLVED", "frameId": "F1"},
+        href="chrome-error://chromewebdata/",
+        nested=True,
+    )
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        result = await b.navigate("https://no-such-host.invalid/")
+
+    assert result["ok"] is False
+    assert result["errorText"] == "net::ERR_NAME_NOT_RESOLVED"
+    assert result["url"] == "chrome-error://chromewebdata/"
+
+
+def test_unwrap_evaluate_handles_both_envelopes():
+    from ceki_sdk._browser import _unwrap_evaluate
+
+    flat = {"result": {"value": "x"}}
+    nested = {"result": {"result": {"value": "x"}}}
+    bare = {"value": "x"}
+    for shape in (flat, nested, bare):
+        assert _unwrap_evaluate(shape).get("value") == "x"
+    assert _unwrap_evaluate(None) == {}
+    assert _unwrap_evaluate({}) == {}
+
+
+def test_token_precedence_matches_contract_across_sdks():
+    """CEKI_AGENT_TOKEN wins over CEKI_API_KEY — the same order as
+    contract.resolve_token(). QA found js honouring it while python did not,
+    so a host exporting a stale CEKI_AGENT_TOKEN billed the wrong agent."""
+    from ceki_sdk import cli, mcp_server
+
+    env = {"CEKI_AGENT_TOKEN": "agent-token", "CEKI_API_KEY": "api-key"}
+    with patch.dict("os.environ", env, clear=True):
+        assert cli._get_api_key() == "agent-token"
+        assert mcp_server._resolve_api_key() == "agent-token"
+
+    with patch.dict("os.environ", {"CEKI_API_KEY": "api-key"}, clear=True):
+        assert cli._get_api_key() == "api-key"
+        assert mcp_server._resolve_api_key() == "api-key"
+
+    with patch.dict("os.environ", {"CEKI_AGENT_TOKEN": "agent-token"}, clear=True):
+        assert cli._get_api_key() == "agent-token"
+        # Only CEKI_AGENT_TOKEN set — MCP must still start.
+        assert mcp_server._resolve_api_key() == "agent-token"

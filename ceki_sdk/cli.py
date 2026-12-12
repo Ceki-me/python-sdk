@@ -48,9 +48,12 @@ def _err(error: str, code: str = "error") -> None:
 
 
 def _get_api_key() -> str:
-    key = os.environ.get("CEKI_API_KEY")
+    # Same precedence as contract.py's resolve_token(): an agent's own token may
+    # live in either variable, so both names are accepted and the agent-specific
+    # one wins.
+    key = os.environ.get("CEKI_AGENT_TOKEN") or os.environ.get("CEKI_API_KEY")
     if not key:
-        _err("CEKI_API_KEY not set", "auth")
+        _err("neither CEKI_AGENT_TOKEN nor CEKI_API_KEY is set", "auth")
         sys.exit(2)
     return key
 
