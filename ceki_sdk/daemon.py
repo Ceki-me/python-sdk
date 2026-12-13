@@ -23,6 +23,20 @@ from . import ConnectOptions, connect
 from ._browser import _unwrap_screenshot_data
 from ._exceptions import ConnectionLost, SessionNotFound
 
+#: Version of the SDK this process loaded. Read from the package metadata (not
+#: a literal) so it always matches what ``ceki --version`` reports; the whole
+#: point of publishing it on /health is comparing the daemon's *loaded* build
+#: against the one on disk after an upgrade.
+try:  # pragma: no cover - trivial env-dependent
+    from importlib.metadata import version as _pkg_version
+
+    SDK_VERSION = _pkg_version("ceki-sdk")
+except Exception:  # pragma: no cover - source tree without metadata
+    try:
+        from . import __version__ as SDK_VERSION  # type: ignore[assignment]
+    except Exception:
+        SDK_VERSION = "unknown"
+
 log = logging.getLogger(__name__)
 
 DAEMON_HOST = "127.0.0.1"
@@ -41,6 +55,24 @@ def daemon_port() -> int:
     return int(os.environ.get("CEKI_DAEMON_PORT", "18777"))
 
 
+def _health(port: int, timeout: float = 2.0) -> dict | None:
+    """The daemon's ``/health`` body, or ``None`` when nothing answers.
+
+    ``version`` and ``sessions`` are present on daemons from v2.41.0 on; older
+    builds answer ``{ok, pid}`` only, which callers must treat as "unknown
+    build, cannot prove it is idle".
+    """
+    try:
+        import urllib.request as _ureq
+
+        req = _ureq.Request(f"http://{DAEMON_HOST}:{port}/health")
+        with _ureq.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read())
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def _health_ok(port: int, timeout: float = 2.0) -> bool:
     """True when a live daemon answers /health on *port*.
 
@@ -49,15 +81,8 @@ def _health_ok(port: int, timeout: float = 2.0) -> bool:
     PPID 1 and keeps the port, while the PID file disappears).  A healthy
     daemon on the port means every CLI — Python or JS — just talks to it.
     """
-    try:
-        import urllib.request as _ureq
-
-        req = _ureq.Request(f"http://{DAEMON_HOST}:{port}/health")
-        with _ureq.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-            return data.get("ok") is True
-    except Exception:
-        return False
+    data = _health(port, timeout=timeout)
+    return data is not None and data.get("ok") is True
 
 
 def _connect_options() -> ConnectOptions:
@@ -126,7 +151,23 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send_json(200, {"ok": True, "pid": os.getpid()})
+            # ``version`` / ``sessions`` let a freshly upgraded CLI notice it is
+            # driving a daemon built from older sources, and decide whether a
+            # restart is safe (never with live rentals).
+            ds = getattr(self.server, "daemon_server", None)
+            sessions = len(getattr(ds, "_sessions", {}) or {}) if ds else 0
+            self._send_json(200, {
+                "ok": True,
+                "pid": os.getpid(),
+                "version": SDK_VERSION,
+                "sessions": sessions,
+                # Which SDK owns this daemon. Both SDKs expose the same port and
+                # the same /health shape, so a caller about to restart it must
+                # know which language the replacement has to be written in —
+                # otherwise python restarts a JS daemon as a python one (or the
+                # reverse) and changes the implementation under the operator.
+                "runtime": "python",
+            })
         else:
             self._send_json(404, {"ok": False, "error": "not found"})
 
