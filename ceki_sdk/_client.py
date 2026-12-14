@@ -347,6 +347,24 @@ class Client:
             await browser.configure(fingerprint=False)
         return browser
 
+    async def _resume_all_browsers(self) -> None:
+        """Re-claim every held session on the current socket.
+
+        Called right after a reconnect. Failures are logged, never raised: a
+        session that cannot be reclaimed is gone anyway, and the caller must not
+        lose the connection over it.
+        """
+        for session_id in list(self._active_browsers.keys()):
+            fut: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
+            self._pending_resumes[session_id] = fut
+            try:
+                await self._ws_send({"type": "resume", "session_id": session_id})
+                await asyncio.wait_for(fut, timeout=15)
+                log.info("resumed session %s after reconnect", session_id)
+            except Exception as exc:
+                self._pending_resumes.pop(session_id, None)
+                log.warning("resume after reconnect failed for %s: %s", session_id, exc)
+
     async def close(self) -> None:
         self._closed = True
         # Close P2P transport first, then browsers
@@ -769,6 +787,14 @@ class Client:
                 )
                 self._reader_task = asyncio.create_task(self._reader_loop(), name="reader")
                 log.info("reconnected successfully")
+                # Reclaim every session this client still holds. A fresh socket
+                # is a NEW connection on the relay: the old one was reaped from
+                # the renter registry on close, so without a resume the session
+                # stays ACTIVE with nobody able to receive its cdp_responses —
+                # commands keep going out, answers go nowhere, every call times
+                # out although the provider is healthy. Resuming restores the
+                # address before the grace timer expires.
+                await self._resume_all_browsers()
                 return
             except Exception as exc:
                 log.warning("reconnect attempt %d failed: %s", attempt + 1, exc)
