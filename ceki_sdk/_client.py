@@ -81,8 +81,16 @@ class Client:
         from ._subscription import ClientSubscription
         self.subscription = ClientSubscription(self)
 
-        # P2P WebRTC transport (primary, WS = fallback)
-        self._p2p: WebRTCTransport | None = None
+        # P2P WebRTC transports, ONE PER SESSION (primary; WS = fallback).
+        #
+        # A rental is per session, so its data channel is too: one client can
+        # hold several rentals (three browsers, or two slots of one browser plus
+        # another), each with its own provider peer. A single transport meant
+        # only the first rent got P2P and every later one stayed on the slower
+        # WS path.
+        self._p2p_sessions: dict[str, WebRTCTransport] = {}
+        # Last transport handed to a session (public accessor below).
+        self._p2p_last: dict[str, WebRTCTransport] = {}
         self._p2p_init_lock = asyncio.Lock()
         self._p2p_enabled: bool = (
             os.environ.get("CEKI_FORCE_WS", "").lower() not in ("1", "true", "yes")
@@ -91,6 +99,25 @@ class Client:
         self._p2p_ice_servers: list[dict[str, Any]] | None = None
         # Signaled when P2P transport is created (self._p2p is set)
         self._p2p_ready = asyncio.Event()
+
+    def p2p_for(self, session_id: str) -> WebRTCTransport | None:
+        """Transport this session should use right now.
+
+        The live one while its channel is open, else the last attempt for that
+        session so ``Browser.send`` can see it is cold and fall back to WS.
+        """
+        live = self._p2p_sessions.get(session_id)
+        if live is not None:
+            return live
+        return self._p2p_last.get(session_id)
+
+    def _drop_p2p(self, session_id: str, close: bool = True) -> None:
+        transport = self._p2p_sessions.pop(session_id, None)
+        if transport is not None and close:
+            try:
+                transport.close()
+            except Exception:
+                pass
 
     def _ws_extra_headers(self) -> dict[str, str]:
         if not self._basic_auth:
@@ -265,20 +292,19 @@ class Client:
                     del self._pending_rents[eid]
             raise TimeoutError("rent timed out waiting for match")
 
-        # Wait for P2P WebRTC transport to initialize before returning Browser.
-        # Otherwise Browser.send() races with _init_p2p() — first CDP falls back
-        # to WS because self._p2p is still None.
-        #
-        # Only wait when P2P has actually been initiated (the relay answered
-        # with a webrtc.offer / the extension started a host-initiated P2P).
-        # If _p2p is still None the signaling never started (or failed) and the
-        # WS path is already the right one — waiting the full 15s here would
-        # stall every rent when the relay simply doesn't do P2P.
-        if self._p2p_enabled and not self._p2p_ready.is_set() and self._p2p is not None:
-            try:
-                await asyncio.wait_for(self._p2p_ready.wait(), timeout=15)
-            except asyncio.TimeoutError:
-                log.warning("P2P transport not ready within 15s, CDP will use WS path")
+        # Wait for THIS session's P2P transport to initialize before returning
+        # the Browser, so its first command does not race _init_p2p(). Scoped to
+        # the session: a sibling rental's readiness must not be reported as ours,
+        # and its absence must not stall this rent.
+        if self._p2p_enabled:
+            deadline = asyncio.get_event_loop().time() + 15
+            while asyncio.get_event_loop().time() < deadline:
+                if match.session_id in self._p2p_sessions:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                if self._p2p_sessions:
+                    log.warning("P2P transport not ready within 15s, CDP will use WS path")
 
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
@@ -347,12 +373,33 @@ class Client:
             await browser.configure(fingerprint=False)
         return browser
 
+    async def _resume_all_browsers(self) -> None:
+        """Re-claim every held session on the current socket.
+
+        Called right after a reconnect. Failures are logged, never raised: a
+        session that cannot be reclaimed is gone anyway, and the caller must not
+        lose the connection over it.
+        """
+        for session_id in list(self._active_browsers.keys()):
+            fut: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
+            self._pending_resumes[session_id] = fut
+            try:
+                await self._ws_send({"type": "resume", "session_id": session_id})
+                await asyncio.wait_for(fut, timeout=15)
+                log.info("resumed session %s after reconnect", session_id)
+            except Exception as exc:
+                self._pending_resumes.pop(session_id, None)
+                log.warning("resume after reconnect failed for %s: %s", session_id, exc)
+
     async def close(self) -> None:
         self._closed = True
-        # Close P2P transport first, then browsers
-        if self._p2p is not None:
-            await self._p2p.close()
-            self._p2p = None
+        # Close every P2P transport
+        for transport in list(self._p2p_sessions.values()):
+            try:
+                await transport.close()
+            except Exception:
+                pass
+        self._p2p_sessions.clear()
         for browser in list(self._active_browsers.values()):
             await browser.close()
         if self._heartbeat_task and not self._heartbeat_task.done():
@@ -366,10 +413,13 @@ class Client:
     async def disconnect(self) -> None:
         """Close the WS without ending active sessions (for resume-pattern)."""
         self._closed = True
-        # Close P2P transport (disconnect WS but keep session)
-        if self._p2p is not None:
-            await self._p2p.close()
-            self._p2p = None
+        # Close every P2P transport
+        for transport in list(self._p2p_sessions.values()):
+            try:
+                await transport.close()
+            except Exception:
+                pass
+        self._p2p_sessions.clear()
         self._active_browsers.clear()
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -561,17 +611,24 @@ class Client:
                 )
             return
         if mtype == "webrtc.ice_candidate":
-            if self._p2p is not None:
+            ice_session = msg.get("session_id", "")
+            ice_transport = self.p2p_for(ice_session) if ice_session else None
+            if ice_transport is not None:
                 asyncio.create_task(
-                    self._p2p.add_ice_candidate(msg),
+                    ice_transport.add_ice_candidate(msg),
                     name="p2p_ice_candidate",
                 )
             return
         if mtype == "webrtc.answer":
             session_id = msg.get("session_id", "")
             sdp = msg.get("sdp", "")
-            if self._p2p is not None and sdp:
-                await self._p2p_set_remote(sdp, session_id[:8])
+            answer_transport = self.p2p_for(session_id) if session_id else None
+            if answer_transport is not None and sdp:
+                try:
+                    await answer_transport.set_remote_description(sdp, type="answer")
+                    log.info("p2p: remote description set for session %s", session_id[:8])
+                except Exception as exc:
+                    log.warning("p2p: set_remote_description failed: %s", exc)
             return
         if mtype == "resume_ok":
             sid = msg.get("session_id", "")
@@ -769,6 +826,14 @@ class Client:
                 )
                 self._reader_task = asyncio.create_task(self._reader_loop(), name="reader")
                 log.info("reconnected successfully")
+                # Reclaim every session this client still holds. A fresh socket
+                # is a NEW connection on the relay: the old one was reaped from
+                # the renter registry on close, so without a resume the session
+                # stays ACTIVE with nobody able to receive its cdp_responses —
+                # commands keep going out, answers go nowhere, every call times
+                # out although the provider is healthy. Resuming restores the
+                # address before the grace timer expires.
+                await self._resume_all_browsers()
                 return
             except Exception as exc:
                 log.warning("reconnect attempt %d failed: %s", attempt + 1, exc)
@@ -789,8 +854,16 @@ class Client:
         Mirrors the front flow in ``useWebRTCP2P.js createAndSendOffer``.
         """
         async with self._p2p_init_lock:
-            if self._p2p is not None:
-                return  # already initialized
+            # Per session: another rental's live channel must not cancel this one.
+            if session_id in self._p2p_sessions:
+                existing = self._p2p_sessions[session_id]
+                if existing.cmd_dc_open or existing.is_connected:
+                    return  # genuinely live for this session
+                self._p2p_sessions.pop(session_id, None)
+                try:
+                    await existing.close()
+                except Exception:
+                    pass
 
             # Merge discovered ICE servers with constructor defaults/environment
             ice_servers = self._p2p_ice_servers or [
@@ -851,9 +924,12 @@ class Client:
                     return
                 if state == "failed":
                     log.warning("p2p: WebRTC connection failed — will use WS fallback")
-                    if self._p2p is not None:
-                        await self._p2p.close()
-                        self._p2p = None
+                    if self._p2p_sessions.get(session_id) is transport:
+                        self._p2p_sessions.pop(session_id, None)
+                    try:
+                        await transport.close()
+                    except Exception:
+                        pass
 
             transport.on_connection_state = _on_conn_state
 
@@ -863,7 +939,8 @@ class Client:
 
             transport.on_data_channel_state = _on_dc_state
 
-            self._p2p = transport
+            self._p2p_last[session_id] = transport
+            self._p2p_sessions[session_id] = transport
 
         try:
             offer_sdp = await transport.create_offer()
@@ -884,9 +961,7 @@ class Client:
             })
         except Exception as exc:
             log.error("p2p: failed to create/send offer: %s", exc)
-            if self._p2p is not None:
-                await self._p2p.close()
-                self._p2p = None
+            self._drop_p2p(session_id)
             return
 
         # Wait for DC to open after offer is sent (DC was created inside create_offer).
@@ -897,8 +972,9 @@ class Client:
             self._p2p_ready.set()
         except asyncio.TimeoutError:
             log.warning("p2p: DC not open within 35s — P2P disabled, WS fallback")
+            if self._p2p_sessions.get(session_id) is transport:
+                self._p2p_sessions.pop(session_id, None)
             await transport.close()
-            self._p2p = None
 
     async def _init_p2p_from_offer(
         self, session_id: str, msg: dict[str, Any],
@@ -911,7 +987,8 @@ class Client:
         creates an answer, and sends the answer back.
         """
         async with self._p2p_init_lock:
-            if self._p2p is not None:
+            # Per session: a handshake for another rental must not swallow this.
+            if session_id in self._p2p_sessions:
                 return  # already initialized
 
             ice_servers = self._p2p_ice_servers or msg.get("ice_servers") or [
@@ -969,9 +1046,12 @@ class Client:
                     return
                 if state == "failed":
                     log.warning("p2p: WebRTC connection failed — will use WS fallback")
-                    if self._p2p is not None:
-                        await self._p2p.close()
-                        self._p2p = None
+                    if self._p2p_sessions.get(session_id) is transport:
+                        self._p2p_sessions.pop(session_id, None)
+                    try:
+                        await transport.close()
+                    except Exception:
+                        pass
 
             transport.on_connection_state = _on_conn_state
 
@@ -980,7 +1060,8 @@ class Client:
 
             transport.on_data_channel_state = _on_dc_state
 
-            self._p2p = transport
+            self._p2p_last[session_id] = transport
+            self._p2p_sessions[session_id] = transport
 
         try:
             sdp = msg.get("sdp", "")
@@ -1002,9 +1083,7 @@ class Client:
             })
         except Exception as exc:
             log.error("p2p: failed to handle incoming offer: %s", exc)
-            if self._p2p is not None:
-                await self._p2p.close()
-                self._p2p = None
+            self._drop_p2p(session_id)
             return
 
         # Wait for DC to open after answer was sent (DC was created inside create_answer).
@@ -1013,17 +1092,9 @@ class Client:
             self._p2p_ready.set()
         except asyncio.TimeoutError:
             log.warning("p2p: DC not open within 35s — P2P disabled, WS fallback")
+            if self._p2p_sessions.get(session_id) is transport:
+                self._p2p_sessions.pop(session_id, None)
             await transport.close()
-            self._p2p = None
-
-    async def _p2p_set_remote(self, sdp: str, sid_short: str) -> None:
-        """Set remote description from webrtc.answer with logging."""
-        try:
-            if self._p2p:
-                await self._p2p.set_remote_description(sdp, type="answer")
-                log.info("p2p: remote description set for session %s", sid_short)
-        except Exception as exc:
-            log.warning("p2p: set_remote_description failed: %s", exc)
 
     async def _signal_shutdown(self, sig) -> None:
         """Cleanup on SIGINT/SIGTERM — close all browsers + disconnect."""

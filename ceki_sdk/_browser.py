@@ -202,7 +202,7 @@ class Browser:
         self._cdp_counter += 1
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[Any] = loop.create_future()
-        p2p = self._client._p2p
+        p2p = self._client.p2p_for(self.session_id)
         using_dc = p2p is not None
         # Tag the future so _on_cdp_response knows which transport
         # the response is expected on. When sent via DC, the WS relay
