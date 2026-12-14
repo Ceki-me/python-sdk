@@ -84,11 +84,63 @@ async def test_gives_up_when_reconnect_attempts_run_out() -> None:
     assert body.get("reason") == "reconnect_exhausted"
 
 
+class _FakeTransport:
+    """Stand-in for WebRTCTransport with a controllable DC outcome."""
+
+    def __init__(self, opens: bool):
+        self.opens = opens
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+    async def wait_dc_open(self):
+        if self.opens:
+            return
+        raise asyncio.TimeoutError
+
+    async def create_offer(self):
+        return "v=0 offer"
+
+    def extract_fingerprint(self):
+        return "fp"
+
+    @property
+    def cmd_dc_open(self):
+        return self.opens
+
+
+@pytest.fixture
+def fake_transport(monkeypatch):
+    """Replace WebRTCTransport construction so retries are observable."""
+    made: list[_FakeTransport] = []
+
+    def _factory(opens: bool):
+        def _make(*_a, **_kw):
+            t = _FakeTransport(opens)
+            made.append(t)
+            return t
+        return _make
+
+    def _install(opens: bool):
+        import ceki_sdk._client as mod
+        monkeypatch.setattr(mod, "WebRTCTransport", _factory(opens))
+
+    return made, _install
+
+
 @pytest.mark.asyncio
-async def test_reconnect_rebuilds_p2p_and_clears_the_ws_fallback(monkeypatch) -> None:
-    # P2P must be enabled for a rebuild to make sense (the autouse fixture
-    # disables it for the WS-only test above).
+async def test_reconnect_retries_until_a_dc_is_really_open(monkeypatch, fake_transport) -> None:
+    """A single rebuild attempt is not enough — this is the regression.
+
+    The previous test only asserted the fallback flag was cleared and a task
+    started; the broken live run showed a rebuild that timed out at 35s and was
+    never retried, leaving the rental on WS for good.
+    """
     monkeypatch.delenv("CEKI_FORCE_WS", raising=False)
+    monkeypatch.setattr("ceki_sdk._client.P2P_RETRY_COOLDOWN", 0.01)
+    made, install = fake_transport
+
     client = Client(
         api_key="testkey",
         relay_url="ws://127.0.0.1:1",
@@ -96,12 +148,62 @@ async def test_reconnect_rebuilds_p2p_and_clears_the_ws_fallback(monkeypatch) ->
         chat_url="https://chat.test",
         reconnect=False,
     )
+    # First attempts fail (cold provider), a later one succeeds.
+    attempts = {"n": 0}
+
+    import ceki_sdk._client as mod
+
+    def _flaky(*_a, **_kw):
+        attempts["n"] += 1
+        t = _FakeTransport(opens=attempts["n"] >= 3)
+        made.append(t)
+        return t
+
+    monkeypatch.setattr(mod, "WebRTCTransport", _flaky)
+    monkeypatch.setattr(mod, "P2P_MAX_RETRIES_PER_SESSION", 5)
+
     browser = Browser(client=client, match=_make_match("sess-p2p"))
     browser._p2p_fallback = True
     client._active_browsers["sess-p2p"] = browser
+    client._ws = object()  # bypass the "not connected" guard on _ws_send
+    client._ws_send = lambda *a, **kw: asyncio.sleep(0)
 
-    client._resume_p2p_after_reconnect()
+    await client._retry_p2p("sess-p2p", "reconnect")
+    for _ in range(20):
+        if "sess-p2p" in client._p2p_sessions:
+            break
+        await asyncio.sleep(0.05)
 
-    # The fallback flag is re-armed and an attempt was scheduled for the session.
+    # The point of the fix: a channel is really open, not merely attempted.
+    assert "sess-p2p" in client._p2p_sessions, "retries never produced an open DC"
+    assert attempts["n"] >= 3
     assert browser._p2p_fallback is False
-    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_retries_stop_at_the_budget(monkeypatch, fake_transport) -> None:
+    monkeypatch.delenv("CEKI_FORCE_WS", raising=False)
+    monkeypatch.setattr("ceki_sdk._client.P2P_RETRY_COOLDOWN", 0.01)
+    monkeypatch.setattr("ceki_sdk._client.P2P_MAX_RETRIES_PER_SESSION", 3)
+    made, install = fake_transport
+    install(opens=False)  # this provider can never do P2P
+
+    client = Client(
+        api_key="testkey",
+        relay_url="ws://127.0.0.1:1",
+        api_url="https://api.test/api",
+        chat_url="https://chat.test",
+        reconnect=False,
+    )
+    browser = Browser(client=client, match=_make_match("sess-nope"))
+    client._active_browsers["sess-nope"] = browser
+    client._ws = object()
+    client._ws_send = lambda *a, **kw: asyncio.sleep(0)
+
+    await client._retry_p2p("sess-nope", "test")
+    await asyncio.sleep(0.5)
+
+    assert "sess-nope" in client._p2p_gave_up
+    assert "sess-nope" not in client._p2p_sessions
+    # Bounded: the provider is not hammered forever.
+    assert len(made) <= 3

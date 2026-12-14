@@ -35,6 +35,16 @@ log = logging.getLogger(__name__)
 
 BACKOFF_STEPS = [1, 2, 4, 8, 16, 32, 60]
 MAX_RECONNECT_ATTEMPTS = 10
+
+# Re-arming P2P for a live session. A data channel can die mid-rent (provider
+# restart, ICE renegotiation) and a single rebuild attempt is not enough: a cold
+# provider often needs longer than the 35s DC budget, after which the session
+# used to be stuck on the WS path for the rest of its life — slow, and the path
+# that breaks whenever a second socket appears. Bounded per session so a
+# provider that cannot do P2P at all is not hammered for hours.
+P2P_MAX_RETRIES_PER_SESSION = 5
+P2P_RETRY_COOLDOWN = 20.0
+P2P_RECHECK_INTERVAL = 60.0
 HEARTBEAT_INTERVAL = 30.0
 HEARTBEAT_TIMEOUT = 90.0
 
@@ -91,6 +101,10 @@ class Client:
         self._p2p_sessions: dict[str, WebRTCTransport] = {}
         # Last transport handed to a session (public accessor below).
         self._p2p_last: dict[str, WebRTCTransport] = {}
+        # Retry bookkeeping: attempts spent per session, and sessions we stopped
+        # retrying for (a provider that cannot do P2P at all).
+        self._p2p_attempts: dict[str, int] = {}
+        self._p2p_gave_up: set[str] = set()
         self._p2p_init_lock = asyncio.Lock()
         self._p2p_enabled: bool = (
             os.environ.get("CEKI_FORCE_WS", "").lower() not in ("1", "true", "yes")
@@ -114,10 +128,16 @@ class Client:
     def _drop_p2p(self, session_id: str, close: bool = True) -> None:
         transport = self._p2p_sessions.pop(session_id, None)
         if transport is not None and close:
-            try:
-                transport.close()
-            except Exception:
-                pass
+            # close() is a coroutine — calling it without awaiting leaks a
+            # "coroutine was never awaited" warning and never tears anything
+            # down.
+            asyncio.create_task(self._close_transport(transport))
+
+    async def _close_transport(self, transport: WebRTCTransport) -> None:
+        try:
+            await transport.close()
+        except Exception:
+            pass
 
     def _ws_extra_headers(self) -> dict[str, str]:
         if not self._basic_auth:
@@ -374,23 +394,74 @@ class Client:
         return browser
 
     def _resume_p2p_after_reconnect(self) -> None:
-        """Rebuild the P2P transport for every held session after a reconnect."""
+        """Re-arm P2P for every held session after a reconnect.
+
+        The DataChannel belonged to the signaling exchange of the socket that
+        died, so every transport is dropped and rebuilt. Retrying is bounded
+        per session (``P2P_MAX_RETRIES_PER_SESSION``) — see ``_retry_p2p``.
+        """
         if not self._p2p_enabled or not self._active_browsers:
             return
         for transport in list(self._p2p_sessions.values()):
-            try:
-                transport.close()
-            except Exception:
-                pass
+            asyncio.create_task(self._close_transport(transport))
         self._p2p_sessions.clear()
+        self._p2p_attempts.clear()
+        self._p2p_gave_up.clear()
         self._p2p_last.clear()
-        for browser in self._active_browsers.values():
-            browser._p2p_fallback = False
         for session_id in list(self._active_browsers.keys()):
-            self._p2p_ready.clear()
+            browser = self._active_browsers.get(session_id)
+            if browser is not None:
+                browser._p2p_fallback = False
+            # A reconnect is a fresh start: give every session its full budget.
+            self._p2p_gave_up.discard(session_id)
             asyncio.create_task(
-                self._init_p2p(session_id), name=f"p2p_retry_{session_id[:8]}",
+                self._retry_p2p(session_id, "reconnect"),
+                name=f"p2p_retry_{session_id[:8]}",
             )
+
+    async def _retry_p2p(self, session_id: str, reason: str) -> None:
+        """Try to bring this session's P2P channel back, within its budget.
+
+        A single attempt is not enough: a cold provider often overruns the 35s
+        DC budget, and the session would then stay on the WS path for the rest
+        of the rental. Attempts are spaced by ``P2P_RETRY_COOLDOWN`` and capped
+        per session, so a provider that cannot do P2P is not hammered.
+        """
+        if not self._p2p_enabled or self._closed:
+            return
+        if session_id not in self._active_browsers:
+            return
+        if session_id in self._p2p_gave_up:
+            return
+        if session_id in self._p2p_sessions:
+            return  # already has a live channel
+
+        attempts = self._p2p_attempts.get(session_id, 0) + 1
+        if attempts > P2P_MAX_RETRIES_PER_SESSION:
+            self._p2p_gave_up.add(session_id)
+            log.warning(
+                "p2p: giving up on session %s after %d attempts (%s) — staying on WS",
+                session_id, attempts - 1, reason,
+            )
+            return
+        self._p2p_attempts[session_id] = attempts
+
+        browser = self._active_browsers.get(session_id)
+        if browser is not None:
+            browser._p2p_fallback = False
+        self._p2p_last.pop(session_id, None)
+        log.warning(
+            "p2p: retry %d/%d for session %s (%s)",
+            attempts, P2P_MAX_RETRIES_PER_SESSION, session_id, reason,
+        )
+        self._p2p_ready.clear()
+        await self._init_p2p(session_id)
+
+        # _init_p2p gives up after its own DC budget; schedule the next round
+        # while the session is still on WS.
+        if session_id not in self._p2p_sessions and session_id not in self._p2p_gave_up:
+            await asyncio.sleep(P2P_RETRY_COOLDOWN)
+            await self._retry_p2p(session_id, "retry-cooldown")
 
     async def _abandon_sessions(self, reason: str) -> None:
         """End every held rental because it can no longer be commanded.
@@ -414,6 +485,8 @@ class Client:
                 browser._ended_reason = reason
                 browser._ended.set()
             self._drop_p2p(session_id)
+            self._p2p_attempts.pop(session_id, None)
+            self._p2p_gave_up.discard(session_id)
             url = f"{self.api_url}/api/sessions/{session_id}/end"
             headers = {
                 "Authorization": f"Bearer {self.api_key}",
@@ -456,6 +529,8 @@ class Client:
             except Exception:
                 pass
         self._p2p_sessions.clear()
+        self._p2p_attempts.clear()
+        self._p2p_gave_up.clear()
         for browser in list(self._active_browsers.values()):
             await browser.close()
         if self._heartbeat_task and not self._heartbeat_task.done():
@@ -476,6 +551,8 @@ class Client:
             except Exception:
                 pass
         self._p2p_sessions.clear()
+        self._p2p_attempts.clear()
+        self._p2p_gave_up.clear()
         self._active_browsers.clear()
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -996,6 +1073,12 @@ class Client:
                         await transport.close()
                     except Exception:
                         pass
+                    # The channel died mid-rent: retry it (bounded) instead of
+                    # living on the WS path for the rest of the rental.
+                    asyncio.create_task(
+                        self._retry_p2p(session_id, "dc-failed"),
+                        name=f"p2p_retry_{session_id[:8]}",
+                    )
 
             transport.on_connection_state = _on_conn_state
 
@@ -1036,6 +1119,7 @@ class Client:
         try:
             await asyncio.wait_for(transport.wait_dc_open(), timeout=35.0)
             self._p2p_ready.set()
+            self._p2p_attempts.pop(session_id, None)
         except asyncio.TimeoutError:
             log.warning("p2p: DC not open within 35s — P2P disabled, WS fallback")
             if self._p2p_sessions.get(session_id) is transport:
@@ -1118,6 +1202,12 @@ class Client:
                         await transport.close()
                     except Exception:
                         pass
+                    # The channel died mid-rent: retry it (bounded) instead of
+                    # living on the WS path for the rest of the rental.
+                    asyncio.create_task(
+                        self._retry_p2p(session_id, "dc-failed"),
+                        name=f"p2p_retry_{session_id[:8]}",
+                    )
 
             transport.on_connection_state = _on_conn_state
 
@@ -1156,6 +1246,7 @@ class Client:
         try:
             await asyncio.wait_for(transport.wait_dc_open(), timeout=35.0)
             self._p2p_ready.set()
+            self._p2p_attempts.pop(session_id, None)
         except asyncio.TimeoutError:
             log.warning("p2p: DC not open within 35s — P2P disabled, WS fallback")
             if self._p2p_sessions.get(session_id) is transport:
