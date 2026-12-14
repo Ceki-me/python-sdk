@@ -373,6 +373,62 @@ class Client:
             await browser.configure(fingerprint=False)
         return browser
 
+    def _resume_p2p_after_reconnect(self) -> None:
+        """Rebuild the P2P transport for every held session after a reconnect."""
+        if not self._p2p_enabled or not self._active_browsers:
+            return
+        for transport in list(self._p2p_sessions.values()):
+            try:
+                transport.close()
+            except Exception:
+                pass
+        self._p2p_sessions.clear()
+        self._p2p_last.clear()
+        for browser in self._active_browsers.values():
+            browser._p2p_fallback = False
+        for session_id in list(self._active_browsers.keys()):
+            self._p2p_ready.clear()
+            asyncio.create_task(
+                self._init_p2p(session_id), name=f"p2p_retry_{session_id[:8]}",
+            )
+
+    async def _abandon_sessions(self, reason: str) -> None:
+        """End every held rental because it can no longer be commanded.
+
+        Closing normally goes through the relay; here the relay socket is the
+        thing that died, so the backend ``POST /api/sessions/:id/end`` (plain
+        HTTPS) is used — the rental stops billing even when the socket never
+        comes back.
+        """
+        session_ids = list(self._active_browsers.keys())
+        if not session_ids:
+            return
+        log.warning("giving up on %d session(s) — %s", len(session_ids), reason)
+        import httpx
+
+        for session_id in session_ids:
+            browser = self._active_browsers.pop(session_id, None)
+            if browser is not None:
+                # Stop local consumers first: no further command is issued on a
+                # session we cannot reach.
+                browser._ended_reason = reason
+                browser._ended.set()
+            self._drop_p2p(session_id)
+            url = f"{self.api_url}/api/sessions/{session_id}/end"
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            }
+            try:
+                async with httpx.AsyncClient() as http:
+                    resp = await http.post(url, headers=headers, json={"reason": reason})
+                    if resp.status_code >= 400:
+                        log.warning(
+                            "session %s end returned %s", session_id, resp.status_code,
+                        )
+            except Exception as exc:
+                log.warning("session %s end failed: %s", session_id, exc)
+
     async def _resume_all_browsers(self) -> None:
         """Re-claim every held session on the current socket.
 
@@ -834,11 +890,21 @@ class Client:
                 # out although the provider is healthy. Resuming restores the
                 # address before the grace timer expires.
                 await self._resume_all_browsers()
+                # The P2P transport died with the socket (its DataChannel was
+                # bound to the old signaling exchange). Rebuild it per session
+                # and re-arm the WS fallback, or every rental stays degraded on
+                # the WS path for the rest of its life.
+                self._resume_p2p_after_reconnect()
                 return
             except Exception as exc:
                 log.warning("reconnect attempt %d failed: %s", attempt + 1, exc)
 
         log.error("max reconnect attempts reached")
+        # No socket means no signaling, hence no P2P handshake either: nothing
+        # can command these rentals any more. They bill by the minute, so end
+        # them over the backend HTTP API instead of leaving them running until
+        # somebody notices.
+        await self._abandon_sessions("reconnect_exhausted")
         self._fail_pending(ConnectionLost("max reconnect attempts reached"))
 
     # ──────────────────────────────────────────────────────────────────────────
