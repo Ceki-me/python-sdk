@@ -471,7 +471,7 @@ async def test_browser_send_falls_back_to_ws_when_no_p2p():
     from ceki_sdk._models import Match
 
     client = MagicMock()
-    client._p2p = None
+    client.p2p_for = MagicMock(return_value=None)
     client._ws_send = AsyncMock()
 
     match = MagicMock(spec=Match)
@@ -525,7 +525,7 @@ async def test_browser_send_p2p_path_when_dc_open():
     p2p_mock.wait_dc_open = AsyncMock()
 
     client = MagicMock()
-    client._p2p = p2p_mock
+    client.p2p_for = MagicMock(return_value=p2p_mock)
     client._ws_send = AsyncMock()
 
     match = MagicMock(spec=Match)
@@ -579,7 +579,7 @@ async def test_dispatch_webrtc_answer_sets_remote_description():
     p2p_mock.set_remote_description = AsyncMock()
     # Mock wait_dc_open to succeed immediately
     p2p_mock.wait_dc_open = AsyncMock()
-    c._p2p = p2p_mock
+    c._p2p_sessions["test"] = p2p_mock
 
     answer_msg = {
         "type": "webrtc.answer",
@@ -602,7 +602,7 @@ async def test_dispatch_webrtc_answer_no_ice_servers():
     p2p_mock.set_remote_description = AsyncMock()
     # Mock wait_dc_open to succeed immediately
     p2p_mock.wait_dc_open = AsyncMock()
-    c._p2p = p2p_mock
+    c._p2p_sessions["test"] = p2p_mock
 
     answer_msg = {"type": "webrtc.answer", "session_id": "test", "sdp": "v=0\r\n"}
     # Should not raise
@@ -618,7 +618,7 @@ async def test_dispatch_webrtc_ice_candidate_no_p2p():
 
     c = Client(api_key="test", relay_url="ws://localhost:9999",
                api_url="https://api.example.com", chat_url="https://chat.example.com")
-    c._p2p = None  # No P2P yet
+    c._p2p_sessions.clear()  # No P2P yet
 
     await c._dispatch({"type": "webrtc.ice_candidate", "session_id": "test"})
 
@@ -632,7 +632,7 @@ async def test_dispatch_webrtc_ice_candidate_with_p2p():
                api_url="https://api.example.com", chat_url="https://chat.example.com")
     p2p_mock = MagicMock()
     p2p_mock.add_ice_candidate = AsyncMock()
-    c._p2p = p2p_mock
+    c._p2p_sessions["test"] = p2p_mock
 
     await c._dispatch({
         "type": "webrtc.ice_candidate",
@@ -1026,7 +1026,7 @@ def _make_browser():
     from ceki_sdk._models import Match
 
     client = MagicMock()
-    client._p2p = None
+    client.p2p_for = MagicMock(return_value=None)
     client._ws_send = AsyncMock()
 
     match = MagicMock(spec=Match)
