@@ -13,6 +13,7 @@ import websockets
 import websockets.exceptions
 
 from ._browser import Browser
+from . import _holders
 from ._exceptions import (
     AuthFailed,
     CdpUnrecoverable,
@@ -328,6 +329,9 @@ class Client:
 
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        # This process now commands the rental — publish that so a daemon
+        # starting alongside does not resume it out from under us.
+        _holders.claim(match.session_id)
         with_restored = False
         # Vault profile restore — do it first so the rent() fingerprint branch
         # below can't clobber a profile-supplied fingerprint. Profile cookies/
@@ -357,6 +361,7 @@ class Client:
         match = Match.model_validate(resp)
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        _holders.claim(match.session_id)
         return browser
 
     async def join(
@@ -385,6 +390,7 @@ class Client:
             raise TimeoutError("join timed out waiting for attach_ok")
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        _holders.claim(match.session_id)
         if not masking_mode:
             await browser.configure(masking_mode=False)
         if isinstance(fingerprint, dict):

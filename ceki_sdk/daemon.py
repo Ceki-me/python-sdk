@@ -24,6 +24,7 @@ from ._browser import _unwrap_screenshot_data
 from ._client import Client
 from ._config import default_api_url
 from ._exceptions import ConnectionLost, SessionNotFound
+from . import _holders
 
 #: Version of the SDK this process loaded. Read from the package metadata (not
 #: a literal) so it always matches what ``ceki --version`` reports; the whole
@@ -737,10 +738,29 @@ class DaemonServer:
             log.warning("startup reconcile: cannot read active sessions: %s", exc)
             return
 
-        orphans = [
+        unheld = [
             info for info in sessions
             if str(info.id) not in self._sessions
         ]
+        if not unheld:
+            return
+
+        # "Active on the backend" is not "abandoned": a one-shot rent in
+        # another process, an app, or a daemon on a different port all hold
+        # working rentals under the same key. Resuming one of those steals it —
+        # a second WS under the same agent token takes over relay delivery and
+        # the original holder loses the session. Only genuinely unclaimed
+        # rentals are ours.
+        orphans = [
+            info for info in unheld
+            if not _holders.is_held(str(info.id))
+        ]
+        held_elsewhere = len(unheld) - len(orphans)
+        if held_elsewhere:
+            log.info(
+                "startup reconcile: leaving %d rental(s) held by other processes alone",
+                held_elsewhere,
+            )
         if not orphans:
             return
 
@@ -872,6 +892,9 @@ class DaemonServer:
         skip the actual WS/P2P teardown.
         """
         self._sessions.pop(session_id, None)
+        # The rental is over — drop our claim so the next daemon's
+        # reconciliation may recover it instead of skipping it as held.
+        _holders.release(session_id)
         if self._sessions:
             return
         clients = list(self._clients.items())
