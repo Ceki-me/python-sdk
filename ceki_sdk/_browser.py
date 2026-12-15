@@ -18,6 +18,7 @@ from .humanize import Humanizer, HumanProfile
 
 if TYPE_CHECKING:
     from ._client import Client
+from . import _holders
 from ._captcha import CaptchaResult
 from ._captcha_solver import SolvedCaptcha
 from ._exceptions import (
@@ -386,6 +387,7 @@ class Browser:
             self._ended_reason = "user_stop"
         finally:
             self._client._active_browsers.pop(self.session_id, None)
+            _holders.release(self.session_id)
 
     async def release(self, *, timeout: float = 10.0) -> None:
         """Alias for :meth:`close` — завершить аренду браузера."""
@@ -1607,6 +1609,7 @@ class Browser:
         self._pending_cdp.clear()
         self._ended.set()
         self._client._active_browsers.pop(self.session_id, None)
+        _holders.release(self.session_id)
 
     async def _on_provider_disconnected(self, msg: dict[str, Any]) -> None:
         for cb in self._provider_disconnected_callbacks:
@@ -1666,6 +1669,7 @@ class Browser:
         self._pending_cdp.clear()
         self._ended.set()
         self._client._active_browsers.pop(self.session_id, None)
+        _holders.release(self.session_id)
 
 
 def _graph_nodes(graph: "InteractionGraph") -> list[dict[str, Any]]:

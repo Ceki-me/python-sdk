@@ -13,6 +13,7 @@ import websockets
 import websockets.exceptions
 
 from ._browser import Browser
+from . import _holders
 from ._exceptions import (
     AuthFailed,
     CdpUnrecoverable,
@@ -328,6 +329,9 @@ class Client:
 
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        # This process now commands the rental — publish that so a daemon
+        # starting alongside does not resume it out from under us.
+        _holders.claim(match.session_id)
         with_restored = False
         # Vault profile restore — do it first so the rent() fingerprint branch
         # below can't clobber a profile-supplied fingerprint. Profile cookies/
@@ -357,6 +361,7 @@ class Client:
         match = Match.model_validate(resp)
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        _holders.claim(match.session_id)
         return browser
 
     async def join(
@@ -385,6 +390,7 @@ class Client:
             raise TimeoutError("join timed out waiting for attach_ok")
         browser = Browser(client=self, match=match, human=human)
         self._active_browsers[match.session_id] = browser
+        _holders.claim(match.session_id)
         if not masking_mode:
             await browser.configure(masking_mode=False)
         if isinstance(fingerprint, dict):
@@ -487,20 +493,38 @@ class Client:
             self._drop_p2p(session_id)
             self._p2p_attempts.pop(session_id, None)
             self._p2p_gave_up.discard(session_id)
-            url = f"{self.api_url}/api/sessions/{session_id}/end"
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            }
-            try:
-                async with httpx.AsyncClient() as http:
-                    resp = await http.post(url, headers=headers, json={"reason": reason})
-                    if resp.status_code >= 400:
-                        log.warning(
-                            "session %s end returned %s", session_id, resp.status_code,
-                        )
-            except Exception as exc:
-                log.warning("session %s end failed: %s", session_id, exc)
+            await self.end_session(session_id, reason=reason)
+
+    async def end_session(self, session_id: str, *, reason: str = "orphan") -> bool:
+        """Close a rental through the backend REST route, not the relay.
+
+        Used when the relay socket is gone (or never carried this session in
+        the current process) and the rental would otherwise keep the backend
+        row open: it bills the host and holds the browser slot until
+        ``max_sessions`` or a manual admin end. Plain HTTPS reaches the API
+        whether or not the WebSocket ever comes back.
+
+        Returns ``True`` when the API accepted the end.
+        """
+        import httpx
+
+        url = f"{self.api_url}/api/sessions/{session_id}/end"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient() as http:
+                resp = await http.post(url, headers=headers, json={"reason": reason})
+                if resp.status_code >= 400:
+                    log.warning(
+                        "session %s end returned %s", session_id, resp.status_code,
+                    )
+                    return False
+                return True
+        except Exception as exc:
+            log.warning("session %s end failed: %s", session_id, exc)
+            return False
 
     async def _resume_all_browsers(self) -> None:
         """Re-claim every held session on the current socket.

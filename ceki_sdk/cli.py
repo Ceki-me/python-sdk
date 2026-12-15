@@ -206,13 +206,37 @@ def _cmd_daemon_start() -> int:
     return 1
 
 
+def _live_daemon_pid() -> int | None:
+    """The pid of the daemon actually answering ``/health`` on our port.
+
+    ``/tmp/ceki-daemon.pid`` is a single fixed path with no port in it, so a
+    second daemon started under ``CEKI_DAEMON_PORT`` overwrites it and the
+    file ends up naming the *other* process: stopping the daemon on one port
+    would signal a process serving a different one. Health is authoritative —
+    every CLI already decides "is it running" from it — so the pid to signal
+    must come from the same answer.
+    """
+    health = _health(daemon_port())
+    if not health or health.get("ok") is not True:
+        return None
+    pid = health.get("pid")
+    return pid if isinstance(pid, int) and pid > 0 else None
+
+
 def _cmd_daemon_stop() -> int:
-    """Stop the daemon by sending SIGTERM."""
-    if not PID_FILE.exists():
-        print("daemon is not running", file=sys.stderr)
+    """Stop the daemon by sending SIGTERM to the process that owns the port."""
+    pid = _live_daemon_pid()
+    if pid is None:
+        # Nothing answers /health. The pid file (if any) may name a recycled
+        # pid — signalling it could kill an unrelated process, so only clear
+        # the file.
+        if PID_FILE.exists():
+            PID_FILE.unlink(missing_ok=True)
+            print("daemon is not running (stale PID file removed)", file=sys.stderr)
+        else:
+            print("daemon is not running", file=sys.stderr)
         return 0
     try:
-        pid = int(PID_FILE.read_text().strip())
         os.kill(pid, signal.SIGTERM)
         for _ in range(20):
             time.sleep(0.25)
@@ -227,7 +251,6 @@ def _cmd_daemon_stop() -> int:
         PID_FILE.unlink(missing_ok=True)
         print("daemon killed (SIGKILL)")
     except (ValueError, OSError) as e:
-        PID_FILE.unlink(missing_ok=True)
         print(f"daemon stop: {e}", file=sys.stderr)
     return 0
 

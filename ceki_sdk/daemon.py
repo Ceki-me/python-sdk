@@ -21,7 +21,10 @@ from typing import Any
 
 from . import ConnectOptions, connect
 from ._browser import _unwrap_screenshot_data
+from ._client import Client
+from ._config import default_api_url
 from ._exceptions import ConnectionLost, SessionNotFound
+from . import _holders
 
 #: Version of the SDK this process loaded. Read from the package metadata (not
 #: a literal) so it always matches what ``ceki --version`` reports; the whole
@@ -83,6 +86,24 @@ def _health_ok(port: int, timeout: float = 2.0) -> bool:
     """
     data = _health(port, timeout=timeout)
     return data is not None and data.get("ok") is True
+
+
+def _rest_client(api_key: str) -> Client:
+    """An unconnected :class:`Client` usable for REST-only calls.
+
+    ``list_sessions`` / ``end_session`` are plain httpx; they need the API URL
+    and the key, not a WebSocket. Startup reconciliation uses this so it can
+    ask the backend what is active *before* deciding to open a socket — a
+    second WS under the same agent token takes over relay delivery and kills
+    the CDP of the current holder, so it must not be opened speculatively.
+    """
+    return Client(
+        api_key=api_key,
+        relay_url="",
+        api_url=_connect_options().api_url or default_api_url(),
+        chat_url="",
+        reconnect=False,
+    )
 
 
 def _connect_options() -> ConnectOptions:
@@ -545,6 +566,11 @@ class DaemonServer:
         self._clients: dict[str, Any] = {}
         self._lock_fd: int | None = None
         self._lock_file = LOCK_FILE
+        # Per-rental budget when re-claiming a rental left by a dead daemon.
+        # ``Client.resume`` has its own 10s WS wait; the margin here covers the
+        # reconnect + P2P setup that follows it. Overridable so tests need not
+        # sit through it.
+        self._reconcile_resume_timeout: float = 15.0
 
     # ── singleton ownership ─────────────────────────────────────────────
 
@@ -647,10 +673,147 @@ class DaemonServer:
             self.host, self.port, os.getpid(),
         )
 
+        # A previous daemon may have died without closing its rentals (SIGKILL,
+        # OOM, host restart). Its sessions were only ever held in memory, so
+        # they are invisible to this process while the backend still counts
+        # them active. Reconcile before serving: adopt what the relay still
+        # knows, end what it does not.
+        self._schedule_startup_reconcile(self._loop)
+
         try:
             self._loop.run_forever()
         finally:
             self._cleanup()
+
+    def _schedule_startup_reconcile(
+        self, loop: asyncio.AbstractEventLoop | None = None,
+    ) -> asyncio.Task | None:
+        """Kick orphan-session reconciliation off the startup path.
+
+        Runs as a task, not inline: the HTTP server must answer ``/health``
+        immediately (every CLI probes it before deciding to start its own
+        daemon), and reconciliation talks to the network.
+        """
+        loop = loop or self._loop
+        if loop is None:
+            return None
+        return loop.create_task(self._reconcile_orphan_sessions())
+
+    async def _reconcile_orphan_sessions(self) -> None:
+        """Adopt or end rentals left active by a dead daemon.
+
+        ``_sessions`` lives only in this process, so a restart makes every
+        rental from a previous incarnation unreachable: ``ceki page <sid>``
+        answers ``session not found`` while the backend keeps billing and the
+        provider keeps the browser slot busy. Startup reconciliation walks the
+        backend's active list for the daemon's own API key and, per rental:
+
+        - ``resume`` when the relay still holds it — the rental is already
+          paid for, so a working session is strictly better than a closed one;
+        - ``POST /api/sessions/:id/end`` when resume fails — otherwise the row
+          never closes and the browser stays blocked.
+
+        The active list is read over plain HTTPS *before* any WebSocket is
+        opened. That ordering matters: a second connection under the same
+        agent token takes over relay delivery and kills the CDP of whoever
+        held it, so a daemon with nothing to recover must not open one. In the
+        normal case (restart with no orphans) this method touches no socket at
+        all.
+
+        Best-effort by design: a backend or relay hiccup must never keep the
+        daemon from starting, so every failure is logged and swallowed.
+        """
+        api_key = os.environ.get("CEKI_AGENT_TOKEN") or os.environ.get("CEKI_API_KEY")
+        if not api_key:
+            # Legitimate: the daemon can start without a key and receive one
+            # with the first rent. Nothing to reconcile against.
+            return
+
+        # REST-only probe: ``list_sessions`` / ``end_session`` are httpx calls
+        # and never touch ``_ws``, so this client stays unconnected.
+        rest = _rest_client(api_key)
+        try:
+            sessions = await rest.list_sessions(active=True, limit=100)
+        except Exception as exc:
+            log.warning("startup reconcile: cannot read active sessions: %s", exc)
+            return
+
+        unheld = [
+            info for info in sessions
+            if str(info.id) not in self._sessions
+        ]
+        if not unheld:
+            return
+
+        # "Active on the backend" is not "abandoned": a one-shot rent in
+        # another process, an app, or a daemon on a different port all hold
+        # working rentals under the same key. Resuming one of those steals it —
+        # a second WS under the same agent token takes over relay delivery and
+        # the original holder loses the session. Only genuinely unclaimed
+        # rentals are ours.
+        orphans = [
+            info for info in unheld
+            if not _holders.is_held(str(info.id))
+        ]
+        held_elsewhere = len(unheld) - len(orphans)
+        if held_elsewhere:
+            log.info(
+                "startup reconcile: leaving %d rental(s) held by other processes alone",
+                held_elsewhere,
+            )
+        if not orphans:
+            return
+
+        log.warning(
+            "startup reconcile: %d rental(s) left active by a previous daemon — %s",
+            len(orphans), ", ".join(str(i.id) for i in orphans),
+        )
+
+        # Only now, with something to re-claim, is a relay socket justified.
+        client = self._clients.get(api_key)
+        owns_client = client is None
+        try:
+            if client is None or getattr(client, "_closed", False):
+                client = await connect(api_key, _connect_options())
+                client._on_session_ended = self._on_session_ended
+            if owns_client:
+                self._clients[api_key] = client
+        except Exception as exc:
+            # No socket → no resume is possible; end the rentals over REST so
+            # they stop billing and free the browser.
+            log.warning(
+                "startup reconcile: relay unavailable (%s) — ending %d rental(s)",
+                exc, len(orphans),
+            )
+            for info in orphans:
+                await rest.end_session(str(info.id), reason="daemon_restart_orphan")
+            return
+
+        for info in orphans:
+            session_id = str(info.id)
+            if session_id in self._sessions:
+                continue
+            try:
+                browser = await asyncio.wait_for(
+                    client.resume(session_id), timeout=self._reconcile_resume_timeout,
+                )
+            except Exception as exc:
+                log.warning(
+                    "startup reconcile: cannot resume %s (%s) — ending the rental",
+                    session_id, exc,
+                )
+                await rest.end_session(session_id, reason="daemon_restart_orphan")
+                continue
+            self._sessions[session_id] = browser
+            log.info("startup reconcile: adopted rental %s", session_id)
+
+        # A client that ended up holding nothing is not worth the socket.
+        if not self._sessions:
+            self._clients.pop(api_key, None)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
     # ── lifecycle ──────────────────────────────────────────────────────
 
@@ -729,6 +892,9 @@ class DaemonServer:
         skip the actual WS/P2P teardown.
         """
         self._sessions.pop(session_id, None)
+        # The rental is over — drop our claim so the next daemon's
+        # reconciliation may recover it instead of skipping it as held.
+        _holders.release(session_id)
         if self._sessions:
             return
         clients = list(self._clients.items())
