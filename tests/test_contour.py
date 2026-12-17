@@ -185,3 +185,55 @@ def test_restart_sdk_daemon_uses_own_interpreter(monkeypatch):
     assert au.restart_sdk_daemon() is True
     assert calls[0][:3] == [au.sys.executable, "-m", "ceki_sdk.cli"]
     assert "daemon" in calls[0] and "restart" in calls[0]
+
+
+def test_is_running_does_not_unlink_a_live_foreign_contour_pid_file(monkeypatch, tmp_path):
+    """Regression: a foreign-contour daemon that answers /health is alive —
+    its pid file must not be treated as stale and deleted."""
+    import http.server
+    import threading as _threading
+
+    monkeypatch.delenv("CEKI_API_URL", raising=False)  # prod CLI
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "18899")
+    pid_file = dmod.pid_file_for(18899)
+    pid_file.write_text("424242")
+    try:
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = (
+                    b'{"ok":true,"pid":424242,"version":"2.44.0","sessions":0,'
+                    b'"runtime":"python","api_url":"https://dev-api.example.test"}'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 18899), _H)
+        t = _threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            monkeypatch.setattr(dmod, "PID_FILE", dmod._LEGACY_PID_FILE)
+            assert dmod.is_running() is False
+            assert pid_file.exists(), "foreign contour daemon is alive — its pid file must stay"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        pid_file.unlink(missing_ok=True)
+
+
+def test_is_running_still_cleans_stale_pid_file_when_nothing_answers(monkeypatch):
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "18898")
+    pid_file = dmod.pid_file_for(18898)
+    pid_file.write_text("999999")
+    try:
+        monkeypatch.setattr(dmod, "PID_FILE", dmod._LEGACY_PID_FILE)
+        assert dmod.is_running() is False
+        assert not pid_file.exists(), "stale pid file with nothing answering is still cleaned"
+    finally:
+        pid_file.unlink(missing_ok=True)

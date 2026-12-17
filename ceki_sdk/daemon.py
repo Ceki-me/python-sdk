@@ -197,8 +197,14 @@ def is_running() -> bool:
     daemon on the port — Python or JS — means "already running", and every
     CLI (Python or JS) should just use it instead of starting its own.
     """
-    if _health_ok(daemon_port()):
+    port = daemon_port()
+    if _health_ok(port):
         return True
+    # Something answers /health but it is a daemon of another contour — it is
+    # alive and its pid file is not stale: never delete another contour's file.
+    raw = _health(port)
+    if raw is not None and raw.get("ok") is True:
+        return False
     # No live daemon on the canonical port.  Remove any stale PID file so a
     # fresh daemon can take ownership cleanly.
     _effective_pid_file().unlink(missing_ok=True)
