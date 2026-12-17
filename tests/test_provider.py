@@ -153,17 +153,20 @@ def test_run_provider_token_required(monkeypatch):
         run_provider()
 
 
-def test_run_provider_inspects_pulls_and_runs(monkeypatch):
+def test_run_provider_inspects_pulls_and_runs(monkeypatch, tmp_path):
     _clean_provider_env(monkeypatch)
     monkeypatch.setenv("CEKI_PROVIDER_TOKEN", "tok")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     docker_bin = "/usr/bin/docker"
     runs: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
         if cmd[:3] == [docker_bin, "image", "inspect"]:
-            return Mock(returncode=1)  # not present → pull next
+            return Mock(returncode=1, stdout="")  # not present → pull next
         if cmd[:2] == [docker_bin, "pull"]:
-            return Mock(returncode=0)
+            return Mock(returncode=0, stdout="")
+        if cmd[:2] == [docker_bin, "rm"]:
+            return Mock(returncode=0, stdout="")
         raise AssertionError(f"unexpected run: {cmd}")
 
     def fake_call(cmd, **kwargs):
@@ -176,13 +179,15 @@ def test_run_provider_inspects_pulls_and_runs(monkeypatch):
         code = run_provider()
 
     assert code == 0
-    assert runs == [
-        [
-            docker_bin, "run", "--rm",
-            "-e", "CEKI_PROVIDER_TOKEN=tok",
-            DEFAULT_IMAGE,
-        ]
-    ]
+    assert len(runs) == 1
+    argv = runs[0]
+    assert argv[:4] == [docker_bin, "run", "-d", "--name"]
+    assert "CEKI_PROVIDER_TOKEN=tok" in argv
+    assert argv[-1] == DEFAULT_IMAGE
+    # the instance is recorded for the autoupdater
+    import json as _json
+    reg = _json.loads((tmp_path / ".ceki" / "providers.json").read_text())
+    assert reg["providers"][0]["image"] == DEFAULT_IMAGE
 
 
 def test_run_provider_pull_failure(monkeypatch):
@@ -213,5 +218,5 @@ def test_run_provider_keyboard_interrupt(monkeypatch):
     with patch("ceki_sdk._provider.shutil.which", return_value="/usr/bin/docker"), \
          patch("ceki_sdk._provider.subprocess.run", return_value=Mock(returncode=0)), \
          patch("ceki_sdk._provider.subprocess.call", side_effect=fake_call):
-        code = run_provider()
+        code = run_provider(timeout=60)
     assert code == 130

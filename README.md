@@ -552,25 +552,43 @@ can be rented out as a public browser.
 
 The provider itself is **not** reimplemented in this SDK. It lives in the
 public repo [Ceki-me/docker-browser](https://github.com/Ceki-me/docker-browser)
-and ships as the Docker Hub image `ceki/provider`. `ceki provider run` pulls
-and runs that image — the launcher stays a single source of truth.
+and ships as the Docker Hub image `iwedmak/provider` (GHCR
+`ghcr.io/ceki-me/docker-browser` is used as a fallback). `ceki provider run`
+pulls and starts that image in **detached** mode and records the instance in
+`~/.ceki/providers.json` — env file path, extra env, proxy and daemon flags
+are remembered so updates recreate the container with the same settings.
 
 ```bash
 export CEKI_PROVIDER_TOKEN=<one-time browser token from your dashboard>
 
-ceki provider run                     # pull + run, stays online until stopped
-ceki provider run --timeout 600       # stop after 10 minutes
-ceki provider run --build ~/docker-browser   # build from a local checkout instead of pulling
+ceki provider run --daemon --max-sessions 3 --env-file ~/.ceki/p1.env
+ceki provider run --source build --build-dir ~/docker-browser   # local dev build
+ceki provider ls                      # registered instances
+ceki provider logs <name> --tail 100
+ceki provider down <name>             # or --all
 ```
 
 The token is issued for one specific browser and cannot be reused for another.
+
+#### Autoupdater
+
+The SDK installs a background service (`ceki autoupdater install|uninstall|status`)
+that ticks every 15 minutes and, independently:
+- upgrades the `ceki-sdk` package when a newer version is on PyPI and the SDK
+  daemon has no live sessions (failures retry next tick, silently);
+- updates registered provider images: skips digests that already failed 3
+  times, defers while the provider has active rentals, recreates the
+  container, waits up to 300 s for online, and rolls back + reports to
+  `POST /api/user/notification` on failure.
+
+`ceki update [--check]` runs one tick manually.
 
 #### Provider environment variables
 
 | Variable | Required | Purpose |
 |---|---|---|
 | `CEKI_PROVIDER_TOKEN` | yes | Extension token issued for this browser |
-| `CEKI_PROVIDER_IMAGE` | no | Image tag (default `ceki/provider:latest`) |
+| `CEKI_PROVIDER_IMAGE` | no | Image tag (default `iwedmak/provider:latest`) |
 | `CEKI_PROVIDER_VIEWPORT` | no | Browser viewport / resolution WxH (default `1920x1080`) |
 | `CEKI_PROVIDER_LOG_LEVEL` | no | Container log verbosity (`DEBUG`/`INFO`/`WARNING`/`ERROR`) |
 | `TZ` | no | Browser timezone (kept consistent with your location) |
