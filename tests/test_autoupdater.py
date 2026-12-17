@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-import pytest
-
 from ceki_sdk import _autoupdater as au
 from ceki_sdk import _provider as prov
 
@@ -172,7 +170,10 @@ def test_tick_updates_sdk_when_idle():
     with patch.object(au, "installed_version", return_value="2.43.0"), \
          patch.object(au, "latest_pypi_version", return_value="2.44.0"), \
          patch.object(au, "daemon_session_count", return_value=0), \
-         patch.object(au, "install_python_package", return_value={"ok": True, "envs": ["/x"], "errors": []}) as install, \
+         patch.object(
+             au, "install_python_package",
+             return_value={"ok": True, "envs": ["/x"], "errors": []},
+         ) as install, \
          patch.object(au, "restart_sdk_daemon", return_value=True) as restart:
         rep = au.tick(skip_providers=True)
     assert install.called

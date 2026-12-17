@@ -2300,14 +2300,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--token", help="Provider extension token (default: $CEKI_PROVIDER_TOKEN)")
     p_run.add_argument("--name", help="Instance name (default provider-<schedule>)")
-    p_run.add_argument("--image", help="Provider image ref (default $CEKI_PROVIDER_IMAGE or iwedmak/provider:latest)")
-    p_run.add_argument("--source", choices=["auto", "hub", "ghcr", "build"], help="Image source (default auto)")
-    p_run.add_argument("--build-dir", dest="build_dir", help="Local docker-browser checkout (with --source build)")
-    p_run.add_argument("--env-file", dest="env_file", help="Env file passed to the container (path is remembered)")
-    p_run.add_argument("--env", action="append", default=[], metavar="K=V", help="Extra env override (repeatable)")
+    p_run.add_argument(
+        "--image",
+        help="Provider image ref (default $CEKI_PROVIDER_IMAGE or iwedmak/provider:latest)",
+    )
+    p_run.add_argument(
+        "--source", choices=["auto", "hub", "ghcr", "build"], help="Image source (default auto)"
+    )
+    p_run.add_argument(
+        "--build-dir", dest="build_dir",
+        help="Local docker-browser checkout (with --source build)",
+    )
+    p_run.add_argument(
+        "--env-file", dest="env_file",
+        help="Env file passed to the container (path is remembered)",
+    )
+    p_run.add_argument(
+        "--env", action="append", default=[], metavar="K=V",
+        help="Extra env override (repeatable)",
+    )
     p_run.add_argument("--proxy", help="Proxy URL for the rented browsers (CEKI_PROXY_URL)")
     p_run.add_argument("--proxy-bypass", dest="proxy_bypass", help="CEKI_PROXY_BYPASS_EXTRA")
-    p_run.add_argument("--daemon", action="store_true", help="Run the provider in daemon mode (CEKI_DAEMON=1)")
+    p_run.add_argument(
+        "--daemon", action="store_true", help="Run the provider in daemon mode (CEKI_DAEMON=1)"
+    )
     p_run.add_argument("--max-sessions", dest="max_sessions", type=int)
     p_run.add_argument("--daemon-port", dest="daemon_port", type=int)
     p_run.add_argument("--cdp-start", dest="cdp_start", type=int)
@@ -2317,7 +2333,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--viewport", help="Browser viewport WxH")
     p_run.add_argument("--relay-url", dest="relay_url", help="Dev only: override relay URL")
     p_run.add_argument("--api-url", dest="api_url", help="Dev only: override API URL")
-    p_run.add_argument("--timeout", type=int, help="Legacy foreground mode: run N seconds then stop")
+    p_run.add_argument(
+        "--timeout", type=int, help="Legacy foreground mode: run N seconds then stop"
+    )
     p_run.add_argument("--verbose", action="store_true", help="Verbose provider logging (DEBUG)")
 
     p_ls = psub.add_parser("ls", help="List registered providers")

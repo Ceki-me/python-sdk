@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -175,10 +174,15 @@ def install_python_package(version: str, pythons: list[Path] | None = None) -> d
             if r.returncode == 0:
                 ok_envs.append(str(py))
             else:
-                errors.append(f"{py}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'pip failed'}")
+                tail = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "pip failed"
+                errors.append(f"{py}: {tail}")
         except Exception as e:  # noqa: BLE001
             errors.append(f"{py}: {e}")
-    return {"ok": bool(ok_envs) and not errors or (bool(ok_envs) and not envs), "envs": ok_envs, "errors": errors}
+    return {
+        "ok": bool(ok_envs) and (not errors or not envs),
+        "envs": ok_envs,
+        "errors": errors,
+    }
 
 
 def restart_sdk_daemon() -> bool:
@@ -218,7 +222,12 @@ def remote_digest(image: str) -> str | None:
                 f"https://ghcr.io/v2/{name}/manifests/{tag}",
                 headers={
                     "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+                    "Accept": ", ".join((
+                        "application/vnd.oci.image.index.v1+json",
+                        "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "application/vnd.oci.image.manifest.v1+json",
+                        "application/vnd.docker.distribution.manifest.v2+json",
+                    )),
                 },
                 timeout=15.0,
             )
@@ -306,7 +315,8 @@ def update_provider_image(
         return {"action": "skip", "detail": "up to date"}
     failed = list(spec.get("failedDigests") or [])
     if remote in failed:
-        return {"action": "skip", "detail": f"digest {remote[:19]} already failed {MAX_ATTEMPTS_PER_DIGEST}x"}
+        detail = f"digest {remote[:19]} already failed {MAX_ATTEMPTS_PER_DIGEST}x"
+        return {"action": "skip", "detail": detail}
 
     if prov.container_running(spec["container"]):
         active = active_fn_(spec["token"], api_url)
@@ -428,7 +438,10 @@ def notify_user(spec: dict[str, Any], info: dict[str, Any]) -> None:
             f"{api_url}/api/user/notification",
             headers={
                 "Authorization": f"Bearer {spec['token']}",
-                "Idempotency-Key": f"{spec['name']}-provider_update_failed-{info['toDigest']}-{info['attempt']}",
+                "Idempotency-Key": (
+                    f"{spec['name']}-provider_update_failed-"
+                    f"{info['toDigest']}-{info['attempt']}"
+                ),
             },
             json=body,
             timeout=15.0,
@@ -460,10 +473,12 @@ def tick(
                         report["sdk"] = {"ok": True, "detail": f"{current} -> {latest}"}
                         log_line(f"sdk updated {current} -> {latest}")
                     else:
-                        report["sdk"] = {"ok": False, "detail": f"install failed: {res['errors']} (retry next tick)"}
+                        detail = f"install failed: {res['errors']} (retry next tick)"
+                        report["sdk"] = {"ok": False, "detail": detail}
                         log_line(f"sdk update failed: {res['errors']}")
                 else:
-                    report["sdk"] = {"ok": False, "detail": f"daemon busy ({sessions} sessions) — retry next tick"}
+                    detail = f"daemon busy ({sessions} sessions) — retry next tick"
+                    report["sdk"] = {"ok": False, "detail": detail}
             else:
                 report["sdk"] = {"ok": True, "detail": f"up to date ({current})"}
         except Exception as e:  # noqa: BLE001
@@ -477,9 +492,14 @@ def tick(
                 res = update_provider_image(spec, notify=notify)
                 report["providers"].append({"name": spec.get("name"), **res})
                 if res.get("action") not in ("skip", None):
-                    log_line(f"provider {spec.get('name')}: {res.get('action')} — {res.get('detail')}")
+                    name, action, detail = (
+                        spec.get("name"), res.get("action"), res.get("detail"),
+                    )
+                    log_line(f"provider {name}: {action} — {detail}")
             except Exception as e:  # noqa: BLE001
-                report["providers"].append({"name": spec.get("name"), "action": "error", "detail": str(e)})
+                report["providers"].append(
+                    {"name": spec.get("name"), "action": "error", "detail": str(e)}
+                )
                 log_line(f"provider {spec.get('name')}: error — {e}")
         prov.save_registry(entries)
 
@@ -511,7 +531,10 @@ def unit_content(python: str, interval_sec: int) -> str:
 
 def install_service(*, interval_sec: int = DEFAULT_INTERVAL_SEC) -> dict[str, Any]:
     if not systemd_available():
-        return {"ok": False, "detail": "systemd not available — run `ceki autoupdater run` under your supervisor"}
+        return {
+            "ok": False,
+            "detail": "systemd not available — run `ceki autoupdater run` under your supervisor",
+        }
     try:
         UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
         UNIT_PATH.write_text(unit_content(sys.executable, interval_sec))
