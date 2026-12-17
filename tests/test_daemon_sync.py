@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import os
 
-import pytest
-
 from ceki_sdk import _daemon_sync as ds
 
 ON_DISK = ds.on_disk_version()
@@ -52,7 +50,9 @@ class TestSyncDaemonVersion:
         assert calls == []
 
     def test_restarts_a_stale_daemon_when_idle(self):
-        ok, calls = self._sync({"ok": True, "version": "0.0.1-old", "sessions": 0, "runtime": "python"})
+        ok, calls = self._sync(
+            {"ok": True, "version": "0.0.1-old", "sessions": 0, "runtime": "python"}
+        )
         assert ok is True
         assert len(calls) == 1
 
@@ -81,7 +81,9 @@ class TestSyncDaemonVersion:
 
     def test_honours_the_escape_hatch(self, monkeypatch):
         monkeypatch.setenv("CEKI_DAEMON_NO_AUTOUPDATE", "1")
-        ok, calls = self._sync({"ok": True, "version": "0.0.1-old", "sessions": 0, "runtime": "python"})
+        ok, calls = self._sync(
+            {"ok": True, "version": "0.0.1-old", "sessions": 0, "runtime": "python"}
+        )
         assert ok is True
         assert calls == []
 

@@ -507,11 +507,11 @@ def test_is_running_health_first_ignores_missing_pid_file(tmp_path, monkeypatch)
     gone.  is_running() must return True (health-first) so the CLI routes to
     the daemon instead of falling to one-shot.
     """
-    from ceki_sdk import daemon as dmod
-
     # Patch the port to a real HTTP server we stand up that answers /health.
     import http.server
     import threading as _threading
+
+    from ceki_sdk import daemon as dmod
 
     port = 18992
 
@@ -566,12 +566,11 @@ def test_cli_daemon_request_routes_to_live_daemon_without_pid_file(tmp_path, mon
     and every command fell to one-shot.  Now the request is health-first.
     """
     import asyncio
+    import http.server
+    import threading as _threading
 
     from ceki_sdk import cli as cli_mod
     from ceki_sdk._exceptions import CekiError
-
-    import http.server
-    import threading as _threading
 
     port = 18994
     hit = {"count": 0}

@@ -12,8 +12,8 @@ import httpx
 import websockets
 import websockets.exceptions
 
-from ._browser import Browser
 from . import _holders
+from ._browser import Browser
 from ._exceptions import (
     AuthFailed,
     CdpUnrecoverable,
@@ -481,7 +481,6 @@ class Client:
         if not session_ids:
             return
         log.warning("giving up on %d session(s) — %s", len(session_ids), reason)
-        import httpx
 
         for session_id in session_ids:
             browser = self._active_browsers.pop(session_id, None)

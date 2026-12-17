@@ -13,7 +13,6 @@ entry point.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import signal
@@ -21,9 +20,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-from .daemon import DAEMON_HOST, PID_FILE, _health, daemon_port
+from .daemon import _effective_pid_file, _health, daemon_port, same_contour
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +108,13 @@ def restart_daemon(*, port: int | None = None) -> bool:
     """
     target_port = port if port is not None else daemon_port()
     health = _health_now(target_port)
+    # Never restart a daemon of another contour: it serves a different API
+    # (prod vs dev) and its replacement would come up under our env.
+    if health and health.get("ok") is True and not same_contour(health):
+        log.error(
+            "daemon on this port serves another contour (api_url mismatch) — not restarting it"
+        )
+        return False
     pid = (health or {}).get("pid")
     if not isinstance(pid, int):
         pid = None
@@ -144,7 +150,7 @@ def restart_daemon(*, port: int | None = None) -> bool:
                 pass
             time.sleep(0.2)
 
-    PID_FILE.unlink(missing_ok=True)
+    _effective_pid_file(target_port).unlink(missing_ok=True)
 
     env = inherited if inherited is not None else dict(os.environ)
     cwd = env.get("PWD") or None
@@ -196,6 +202,10 @@ def sync_daemon_version(
     health = check()
     if not health or health.get("ok") is not True:
         return False  # not running — nothing to sync
+
+    # A daemon of another contour on this port is not ours to sync.
+    if not same_contour(health):
+        return False
 
     # Both SDKs serve the same port with the same /health shape. Restarting a
     # daemon written in the other language would swap the implementation under

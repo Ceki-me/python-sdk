@@ -28,7 +28,9 @@ async def _rent_one(browser_id: int, client, mock_relay: MockRelayServer):
     """Rent a session over the mock relay and return the Browser."""
     rent_task = asyncio.create_task(client.rent(schedule_id=browser_id))
     await mock_relay.wait_for_message("rent")
-    await mock_relay.send_to_all({"type": "rent_pending", "event_id": str(browser_id), "schedule_id": browser_id})
+    await mock_relay.send_to_all(
+        {"type": "rent_pending", "event_id": str(browser_id), "schedule_id": browser_id}
+    )
     await asyncio.sleep(0.05)
     await mock_relay.send_to_all({
         "type": "match",
@@ -66,7 +68,9 @@ async def test_reconnect_resumes_every_held_session(mock_relay: MockRelayServer)
 
 
 @pytest.mark.asyncio
-async def test_reconnect_resume_failure_does_not_kill_the_connection(mock_relay: MockRelayServer) -> None:
+async def test_reconnect_resume_failure_does_not_kill_the_connection(
+    mock_relay: MockRelayServer,
+) -> None:
     """A session that cannot be reclaimed is gone anyway — the client keeps its
     socket instead of tearing everything down over one dead session."""
     url = f"ws://127.0.0.1:{mock_relay.port}"

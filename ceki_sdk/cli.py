@@ -17,6 +17,12 @@ import httpx
 
 from . import ConnectOptions, connect
 from ._browser import _unwrap_screenshot_data
+from ._daemon_sync import (
+    on_disk_version,
+    restart_daemon,
+    running_version,
+    sync_daemon_version,
+)
 from ._exceptions import (
     AuthFailed,
     CaptchaTimeoutError,
@@ -32,13 +38,27 @@ from ._state import (
     save_session,
     update_last_seen_ts,
 )
-from .daemon import DAEMON_HOST, PID_FILE, _health, _health_ok, daemon_port, is_running
-from ._daemon_sync import (
-    on_disk_version,
-    restart_daemon,
-    running_version,
-    sync_daemon_version,
+from .daemon import (
+    DAEMON_HOST,
+    PID_FILE,
+    _effective_pid_file,
+    _health,
+    _health_ok,
+    daemon_port,
+    is_running,
 )
+
+
+def _pid_file() -> Path:
+    """PID file for the current daemon port.
+
+    ``ceki_sdk.cli._pid_file()`` may be overridden (tests, operator); otherwise
+    resolve the per-port file so two daemons on one host cannot overwrite each
+    other's pointer.
+    """
+    if PID_FILE != Path("/tmp/ceki-daemon.pid"):
+        return PID_FILE
+    return _effective_pid_file(daemon_port())
 
 
 def _out(data: Any) -> None:
@@ -158,7 +178,7 @@ async def _daemon_request(
                 raise CekiError(body.get("error", "daemon error"))
             return True, body.get("result")
     except httpx.ConnectError:
-        PID_FILE.unlink(missing_ok=True)
+        _pid_file().unlink(missing_ok=True)
         return False, None  # stale PID → clean fallback
     except httpx.TimeoutException:
         raise CekiError("daemon not responding (timeout), start daemon first")
@@ -173,9 +193,9 @@ def _cmd_daemon_start() -> int:
     """Start the daemon as a detached subprocess."""
     if is_running():
         pid = "?"
-        if PID_FILE.exists():
+        if _pid_file().exists():
             try:
-                pid = PID_FILE.read_text().strip()
+                pid = _pid_file().read_text().strip()
             except OSError:
                 pass
         print(f"daemon already running (pid {pid})")
@@ -225,13 +245,24 @@ def _live_daemon_pid() -> int | None:
 
 def _cmd_daemon_stop() -> int:
     """Stop the daemon by sending SIGTERM to the process that owns the port."""
+    health = _health(daemon_port())
+    if health and health.get("ok") is True:
+        from .daemon import same_contour
+
+        if not same_contour(health):
+            _err(
+                f"daemon on this port serves {health.get('api_url')} (another contour) "
+                "— not stopping it",
+                "daemon",
+            )
+            return 6
     pid = _live_daemon_pid()
     if pid is None:
         # Nothing answers /health. The pid file (if any) may name a recycled
         # pid — signalling it could kill an unrelated process, so only clear
         # the file.
-        if PID_FILE.exists():
-            PID_FILE.unlink(missing_ok=True)
+        if _pid_file().exists():
+            _pid_file().unlink(missing_ok=True)
             print("daemon is not running (stale PID file removed)", file=sys.stderr)
         else:
             print("daemon is not running", file=sys.stderr)
@@ -248,7 +279,7 @@ def _cmd_daemon_stop() -> int:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        PID_FILE.unlink(missing_ok=True)
+        _pid_file().unlink(missing_ok=True)
         print("daemon killed (SIGKILL)")
     except (ValueError, OSError) as e:
         print(f"daemon stop: {e}", file=sys.stderr)
@@ -257,11 +288,21 @@ def _cmd_daemon_stop() -> int:
 
 def _cmd_daemon_status() -> int:
     """Show daemon status (health-first — survives a lost PID file)."""
+    raw_health = _health(daemon_port())
+    if raw_health and raw_health.get("ok") is True and not is_running():
+        from .daemon import same_contour
+
+        print(
+            f"daemon on {DAEMON_HOST}:{daemon_port()} answers, but serves another contour "
+            f"(api_url={raw_health.get('api_url')}, "
+            f"same_contour={same_contour(raw_health)}) — ignored"
+        )
+        return 0
     if is_running():
         pid = "?"
-        if PID_FILE.exists():
+        if _pid_file().exists():
             try:
-                pid = PID_FILE.read_text().strip()
+                pid = _pid_file().read_text().strip()
             except OSError:
                 pass
         port = daemon_port()
@@ -276,6 +317,12 @@ def _cmd_daemon_status() -> int:
         print(f"  cli version: {wanted}")
         print(f"  stale:       {running != wanted}")
         print(f"  sessions:    {sessions if sessions is not None else 'unknown'}")
+        from .daemon import same_contour
+
+        api_url = (health or {}).get("api_url")
+        if api_url:
+            print(f"  api_url:     {api_url}")
+        print(f"  same_contour: {same_contour(health)}")
     else:
         print("daemon is not running")
     return 0
@@ -314,30 +361,144 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
 
 def _cmd_provider(args: argparse.Namespace) -> int:
-    """Run a browser provider via the official docker-browser image.
+    """Run and manage local browser providers (docker image)."""
+    from . import _provider as prov
 
-    Long-running: pulls the provider image (Docker Hub ``ceki/provider`` with a
-    GHCR fallback) and runs the container — Chromium + Ceki extension + token
-    handshake — keeping the browser online until SIGTERM/SIGINT.  The provider
-    launcher itself lives in the public repo Ceki-me/docker-browser; the SDK
-    only orchestrates docker.
-    """
-    from ._provider import ProviderError, run_provider
-
+    action = getattr(args, "provider_action", None)
     try:
-        return run_provider(
-            token=args.token,
-            image=args.image,
-            build=args.build,
-            viewport=args.viewport,
-            timeout=args.timeout,
-            verbose=args.verbose,
-        )
-    except ProviderError as e:
+        if action == "run":
+            env_pairs = getattr(args, "env", []) or []
+            env_map: dict[str, str] = {}
+            for item in env_pairs:
+                if "=" not in item:
+                    raise prov.ProviderError(
+                        f"--env expects KEY=VALUE, got: {item!r}"
+                    )
+                k, v = item.split("=", 1)
+                env_map[k] = v
+            return prov.run_provider(
+                token=args.token,
+                name=getattr(args, "name", None),
+                image=args.image,
+                source=getattr(args, "source", None),
+                build=getattr(args, "build_dir", None),
+                viewport=args.viewport,
+                timeout=args.timeout,
+                verbose=args.verbose,
+                env_file=getattr(args, "env_file", None),
+                env=env_map,
+                proxy=getattr(args, "proxy", None),
+                proxy_bypass=getattr(args, "proxy_bypass", None),
+                daemon=bool(getattr(args, "daemon", False)),
+                max_sessions=getattr(args, "max_sessions", None),
+                daemon_port=getattr(args, "daemon_port", None),
+                cdp_start=getattr(args, "cdp_start", None),
+                display_start=getattr(args, "display_start", None),
+                persist=bool(getattr(args, "persist", False)),
+                storage_key=getattr(args, "storage_key", None),
+                relay_url=getattr(args, "relay_url", None),
+                api_url=getattr(args, "api_url", None),
+            )
+        if action == "ls":
+            rows = []
+            for spec in prov.load_registry():
+                rows.append({
+                    "name": spec.get("name"),
+                    "container": spec.get("container"),
+                    "schedule": spec.get("schedule"),
+                    "image": spec.get("image"),
+                    "runImage": spec.get("runImage"),
+                    "source": spec.get("source"),
+                    "running": prov.container_running(spec.get("container", "")),
+                    "daemon": spec.get("daemon"),
+                    "envFile": spec.get("envFile"),
+                    "createdAt": spec.get("createdAt"),
+                })
+            if getattr(args, "as_json", False):
+                _out(rows)
+            else:
+                if not rows:
+                    print("No providers.")
+                for r in rows:
+                    print(
+                        str(r["name"]).ljust(16)
+                        + str(r["schedule"] if r["schedule"] is not None else "—").ljust(10)
+                        + ("yes" if r["running"] else "no").ljust(9)
+                        + str(r["runImage"] or "").ljust(44)
+                        + str(r["container"] or "")
+                    )
+            return 0
+        if action == "down":
+            if getattr(args, "all", False) or getattr(args, "name", None) == "--all":
+                stopped = []
+                for spec in prov.load_registry():
+                    prov.down_provider(str(spec.get("name")))
+                    stopped.append(spec.get("name"))
+                _out({"ok": True, "stopped": stopped})
+                return 0
+            name = getattr(args, "name", None)
+            if not name:
+                _err("Usage: ceki provider down <name|--all>", "args")
+                return 1
+            ok = prov.down_provider(name)
+            _out({"ok": ok, "name": name})
+            return 0 if ok else 1
+        if action == "logs":
+            sys.stdout.write(prov.provider_logs(args.name, getattr(args, "tail", 200)))
+            return 0
+        if action == "rm":
+            prov.down_provider(args.name)
+            _out({"ok": True, "name": args.name})
+            return 0
+        _err(f"Unknown provider action: {action}", "args")
+        return 1
+    except prov.ProviderError as e:
         _err(str(e), "provider")
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+def _cmd_autoupdater(args: argparse.Namespace) -> int:
+    from . import _autoupdater as au
+
+    action = getattr(args, "autoupdater_action", None)
+    try:
+        if action == "install":
+            res = au.install_service(interval_sec=getattr(args, "interval", 900))
+            _out(res)
+            return 0 if res.get("ok") else 1
+        if action == "uninstall":
+            res = au.uninstall_service()
+            _out(res)
+            return 0 if res.get("ok") else 1
+        if action == "status":
+            _out(au.service_status())
+            return 0
+        if action == "run":
+            au.run_loop(
+                interval_sec=getattr(args, "interval", 900),
+                once=bool(getattr(args, "once", False)),
+            )
+            return 0
+        if action == "logs":
+            _out(au.tail_log(getattr(args, "tail", 50)))
+            return 0
+        _err(f"Unknown autoupdater action: {action}", "args")
+        return 1
+    except Exception as e:  # noqa: BLE001
+        _err(str(e), "error")
+        return 1
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    from . import _autoupdater as au
+
+    if getattr(args, "check", False):
+        _out({"installed": au.installed_version(), "latest": au.latest_npm_version()})
+        return 0
+    _out(au.tick(notify=au.notify_user))
+    return 0
 
 
 async def _cmd_rent(args: argparse.Namespace) -> None:
@@ -2173,43 +2334,86 @@ def build_parser() -> argparse.ArgumentParser:
     # ── provider subcommand ───────────────────────────────────────────
     p_provider = sub.add_parser(
         "provider",
-        help="Run a browser provider — rent out this machine's browser",
+        help="Run and manage local browser providers (Docker)",
     )
     psub = p_provider.add_subparsers(dest="provider_action", required=True)
     p_run = psub.add_parser(
         "run",
         help=(
-            "Pull and run the official provider image (ceki/provider on "
-            "Docker Hub, falling back to ghcr.io/ceki-me/docker-browser) and "
-            "keep the browser online, auto-accepting rentals"
+            "Pull and run the official provider image (iwedmak/provider on "
+            "Docker Hub, ghcr.io/ceki-me/docker-browser as fallback) in "
+            "detached mode and record it in ~/.ceki/providers.json"
         ),
     )
-    p_run.add_argument(
-        "--token",
-        help="Provider extension token (default: $CEKI_PROVIDER_TOKEN)",
-    )
+    p_run.add_argument("--token", help="Provider extension token (default: $CEKI_PROVIDER_TOKEN)")
+    p_run.add_argument("--name", help="Instance name (default provider-<schedule>)")
     p_run.add_argument(
         "--image",
-        help=(
-            "Provider image tag (default: $CEKI_PROVIDER_IMAGE or "
-            "ceki/provider:latest, falling back to the GHCR build if the "
-            "Docker Hub pull fails)"
-        ),
+        help="Provider image ref (default $CEKI_PROVIDER_IMAGE or iwedmak/provider:latest)",
     )
     p_run.add_argument(
-        "--build",
-        help="Build the image from a local docker-browser checkout instead of pulling",
+        "--source", choices=["auto", "hub", "ghcr", "build"], help="Image source (default auto)"
     )
     p_run.add_argument(
-        "--viewport",
-        help="Browser viewport WxH (default 1920x1080)",
+        "--build-dir", dest="build_dir",
+        help="Local docker-browser checkout (with --source build)",
     )
     p_run.add_argument(
-        "--timeout",
-        type=int,
-        help="Run for N seconds then stop (default: run until stopped)",
+        "--env-file", dest="env_file",
+        help="Env file passed to the container (path is remembered)",
+    )
+    p_run.add_argument(
+        "--env", action="append", default=[], metavar="K=V",
+        help="Extra env override (repeatable)",
+    )
+    p_run.add_argument("--proxy", help="Proxy URL for the rented browsers (CEKI_PROXY_URL)")
+    p_run.add_argument("--proxy-bypass", dest="proxy_bypass", help="CEKI_PROXY_BYPASS_EXTRA")
+    p_run.add_argument(
+        "--daemon", action="store_true", help="Run the provider in daemon mode (CEKI_DAEMON=1)"
+    )
+    p_run.add_argument("--max-sessions", dest="max_sessions", type=int)
+    p_run.add_argument("--daemon-port", dest="daemon_port", type=int)
+    p_run.add_argument("--cdp-start", dest="cdp_start", type=int)
+    p_run.add_argument("--display-start", dest="display_start", type=int)
+    p_run.add_argument("--persist", action="store_true")
+    p_run.add_argument("--storage-key", dest="storage_key")
+    p_run.add_argument("--viewport", help="Browser viewport WxH")
+    p_run.add_argument("--relay-url", dest="relay_url", help="Dev only: override relay URL")
+    p_run.add_argument("--api-url", dest="api_url", help="Dev only: override API URL")
+    p_run.add_argument(
+        "--timeout", type=int, help="Legacy foreground mode: run N seconds then stop"
     )
     p_run.add_argument("--verbose", action="store_true", help="Verbose provider logging (DEBUG)")
+
+    p_ls = psub.add_parser("ls", help="List registered providers")
+    p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+    p_down = psub.add_parser("down", help="Stop and remove a provider (or --all)")
+    p_down.add_argument("name", nargs="?")
+    p_down.add_argument("--all", action="store_true")
+
+    p_logs = psub.add_parser("logs", help="Provider container logs")
+    p_logs.add_argument("name")
+    p_logs.add_argument("--tail", type=int, default=200)
+
+    p_rm = psub.add_parser("rm", help="Remove a provider from the registry")
+    p_rm.add_argument("name")
+
+    # ── autoupdater subcommand ────────────────────────────────────────
+    p_auto = sub.add_parser("autoupdater", help="Background SDK + provider image updater")
+    asub = p_auto.add_subparsers(dest="autoupdater_action", required=True)
+    p_ai = asub.add_parser("install", help="Install the systemd service")
+    p_ai.add_argument("--interval", type=int, default=900)
+    asub.add_parser("uninstall", help="Remove the systemd service")
+    asub.add_parser("status", help="Show service status")
+    p_ar = asub.add_parser("run", help="Run the loop in the foreground")
+    p_ar.add_argument("--interval", type=int, default=900)
+    p_ar.add_argument("--once", action="store_true")
+    p_al = asub.add_parser("logs", help="Tail ~/.ceki/autoupdater.log")
+    p_al.add_argument("--tail", type=int, default=50)
+
+    p_update = sub.add_parser("update", help="One manual autoupdater tick")
+    p_update.add_argument("--check", action="store_true")
 
     return parser
 
@@ -2217,6 +2421,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+
+    # Lazy install of the autoupdater service on the first CLI run. pip runs
+    # no install hooks, and a CLI run from a source checkout must never
+    # register a host service — the helper checks both (site-packages only).
+    if args.command != "autoupdater" and os.environ.get("CEKI_AUTOUPDATER_DISABLE") != "1":
+        try:
+            from ._state import ceki_home
+
+            marker = ceki_home() / ".autoupdater-installed"
+            if not marker.exists():
+                from . import _autoupdater as _au
+
+                if _au.lazy_ensure_installed():
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(_au._now_iso() + " " + sys.executable + "\n")
+        except Exception:
+            pass
 
     handlers = {
         "rent": _cmd_rent,
@@ -2258,6 +2479,12 @@ def main() -> None:
 
     if args.command == "provider":
         sys.exit(_cmd_provider(args))
+
+    if args.command == "autoupdater":
+        sys.exit(_cmd_autoupdater(args))
+
+    if args.command == "update":
+        sys.exit(_cmd_update(args))
 
     if args.command == "mcp":
         from .mcp_server import main as mcp_main

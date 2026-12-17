@@ -19,12 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import ConnectOptions, connect
+from . import ConnectOptions, _holders, connect
 from ._browser import _unwrap_screenshot_data
 from ._client import Client
 from ._config import default_api_url
 from ._exceptions import ConnectionLost, SessionNotFound
-from . import _holders
 
 #: Version of the SDK this process loaded. Read from the package metadata (not
 #: a literal) so it always matches what ``ceki --version`` reports; the whole
@@ -45,6 +44,41 @@ log = logging.getLogger(__name__)
 DAEMON_HOST = "127.0.0.1"
 PID_FILE = Path("/tmp/ceki-daemon.pid")
 LOCK_FILE = Path("/tmp/ceki-daemon.lock")
+
+
+def pid_file_for(port: int) -> Path:
+    """Per-port PID file (the legacy single path is kept as a compat pointer).
+
+    Like the JS daemon: a second daemon started under ``CEKI_DAEMON_PORT``
+    would overwrite the one fixed file and ``daemon stop`` would signal the
+    wrong process.
+    """
+    return Path(f"/tmp/ceki-daemon-{port}.pid")
+
+
+def lock_file_for(port: int) -> Path:
+    return Path(f"/tmp/ceki-daemon-{port}.lock")
+
+
+_LEGACY_PID_FILE = Path("/tmp/ceki-daemon.pid")
+_LEGACY_LOCK_FILE = Path("/tmp/ceki-daemon.lock")
+
+
+def _effective_pid_file(port: int | None = None) -> Path:
+    """The PID file this daemon/CLI should use.
+
+    A monkeypatched module ``PID_FILE`` (tests, or an operator override) wins;
+    otherwise the per-port path keeps two daemons from overwriting each other.
+    """
+    if PID_FILE != _LEGACY_PID_FILE:
+        return PID_FILE
+    return pid_file_for(port if port is not None else daemon_port())
+
+
+def _effective_lock_file(port: int | None = None) -> Path:
+    if LOCK_FILE != _LEGACY_LOCK_FILE:
+        return LOCK_FILE
+    return lock_file_for(port if port is not None else daemon_port())
 
 # Ports probed (in order) when the daemon auto-picks a free port.  The first
 # (18777) is the canonical singleton port shared across Python *and* JS SDKs —
@@ -76,16 +110,49 @@ def _health(port: int, timeout: float = 2.0) -> dict | None:
         return None
 
 
+def same_contour(health: dict | None) -> bool:
+    """Whether a daemon answers for the same contour (same API base URL).
+
+    Prod and dev run their daemons on the same host. A daemon rents through
+    the URL it was started with, not the caller's — routing a dev CLI at a
+    prod daemon silently sends the rent to prod. Returns True for daemons
+    that do not report ``api_url`` (pre-field builds): cannot prove a
+    mismatch.
+    """
+    got = (health or {}).get("api_url")
+    if not got:
+        return True
+    want = (_connect_options().api_url or default_api_url()).rstrip("/")
+    have = str(got).strip().rstrip("/")
+    if have == want:
+        return True
+    global _contour_warned
+    if not _contour_warned:
+        _contour_warned = True
+        print(
+            f"daemon on this port serves {have} (contour mismatch: this CLI is "
+            f"configured for {want}) — ignoring it",
+            file=sys.stderr,
+        )
+    return False
+
+
+_contour_warned = False
+
+
 def _health_ok(port: int, timeout: float = 2.0) -> bool:
-    """True when a live daemon answers /health on *port*.
+    """True when a live daemon answers /health on *port* for this contour.
 
     This is the *source of truth* for "is the daemon running" — NOT the PID
     file, which is lossy across host/docker restarts (the daemon orphans with
     PPID 1 and keeps the port, while the PID file disappears).  A healthy
     daemon on the port means every CLI — Python or JS — just talks to it.
+
+    A daemon of another contour (different ``api_url`` in /health) is treated
+    as not-ours — see :func:`same_contour`.
     """
     data = _health(port, timeout=timeout)
-    return data is not None and data.get("ok") is True
+    return data is not None and data.get("ok") is True and same_contour(data)
 
 
 def _rest_client(api_key: str) -> Client:
@@ -129,11 +196,17 @@ def is_running() -> bool:
     daemon on the port — Python or JS — means "already running", and every
     CLI (Python or JS) should just use it instead of starting its own.
     """
-    if _health_ok(daemon_port()):
+    port = daemon_port()
+    if _health_ok(port):
         return True
+    # Something answers /health but it is a daemon of another contour — it is
+    # alive and its pid file is not stale: never delete another contour's file.
+    raw = _health(port)
+    if raw is not None and raw.get("ok") is True:
+        return False
     # No live daemon on the canonical port.  Remove any stale PID file so a
     # fresh daemon can take ownership cleanly.
-    PID_FILE.unlink(missing_ok=True)
+    _effective_pid_file().unlink(missing_ok=True)
     return False
 
 
@@ -188,6 +261,8 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
                 # otherwise python restarts a JS daemon as a python one (or the
                 # reverse) and changes the implementation under the operator.
                 "runtime": "python",
+                # The contour this daemon serves (its resolved API base URL).
+                "api_url": _connect_options().api_url or default_api_url(),
             })
         else:
             self._send_json(404, {"ok": False, "error": "not found"})
@@ -565,7 +640,7 @@ class DaemonServer:
         self._sessions: dict[str, Any] = {}
         self._clients: dict[str, Any] = {}
         self._lock_fd: int | None = None
-        self._lock_file = LOCK_FILE
+        self._lock_file = _effective_lock_file(self.port)
         # Per-rental budget when re-claiming a rental left by a dead daemon.
         # ``Client.resume`` has its own 10s WS wait; the margin here covers the
         # reconnect + P2P setup that follows it. Overridable so tests need not
@@ -654,7 +729,9 @@ class DaemonServer:
         try:
             self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
         except OSError as exc:
-            if getattr(exc, "errno", None) == errno.EADDRINUSE and not os.environ.get("CEKI_DAEMON_PORT"):
+            if getattr(exc, "errno", None) == errno.EADDRINUSE and not os.environ.get(
+                "CEKI_DAEMON_PORT"
+            ):
                 self.port = self._pick_free_port()
                 self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
             else:
@@ -666,8 +743,8 @@ class DaemonServer:
         )
         self._thread.start()
 
-        # PID file
-        PID_FILE.write_text(str(os.getpid()))
+        # PID file (per port)
+        _effective_pid_file(self.port).write_text(str(os.getpid()))
         log.info(
             "daemon started — %s:%d (pid %d)",
             self.host, self.port, os.getpid(),
@@ -906,7 +983,7 @@ class DaemonServer:
 
     def _cleanup(self) -> None:
         self._release_singleton()
-        PID_FILE.unlink(missing_ok=True)
+        _effective_pid_file(self.port).unlink(missing_ok=True)
         log.info("daemon stopped")
 
 

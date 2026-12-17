@@ -162,7 +162,8 @@ async def test_startup_reconcile_is_a_noop_without_an_api_key(monkeypatch):
     monkeypatch.delenv("CEKI_API_KEY", raising=False)
     daemon = DaemonServer()
 
-    from unittest.mock import AsyncMock as _AsyncMock, patch
+    from unittest.mock import AsyncMock as _AsyncMock
+    from unittest.mock import patch
 
     connect_mock = _AsyncMock()
     with patch("ceki_sdk.daemon.connect", connect_mock):
