@@ -104,3 +104,84 @@ def test_autoupdater_updates_only_its_own_interpreter(monkeypatch):
     assert res["ok"] is True
     assert len(calls) == 1
     assert calls[0][0] == str(Path(au.sys.executable))
+
+
+# ── QA findings: same_contour in sync/restart, daemon stop, status, unit env ──
+
+
+def test_sync_daemon_version_refuses_foreign_contour(monkeypatch):
+    from ceki_sdk import _daemon_sync as ds
+
+    monkeypatch.delenv("CEKI_API_URL", raising=False)
+    called = []
+    res = ds.sync_daemon_version(
+        quiet=True,
+        probe=lambda: {
+            "ok": True, "pid": 1, "version": "0.0.1-old", "sessions": 0,
+            "runtime": "python", "api_url": "https://dev-api.example.test",
+        },
+        restart=lambda: called.append(1) or True,
+    )
+    assert res is False
+    assert called == []
+
+
+def test_restart_daemon_refuses_foreign_contour(monkeypatch):
+    from ceki_sdk import _daemon_sync as ds
+
+    monkeypatch.delenv("CEKI_API_URL", raising=False)
+    monkeypatch.setattr(ds, "_health_now", lambda *_a, **_k: {
+        "ok": True, "pid": 123, "api_url": "https://dev-api.example.test",
+    })
+    killed = []
+    monkeypatch.setattr(ds.os, "kill", lambda *a, **k: killed.append(a))
+    assert ds.restart_daemon() is False
+    assert killed == []
+
+
+def test_daemon_stop_refuses_foreign_contour(monkeypatch, capsys):
+    from ceki_sdk import cli as cli_mod
+
+    monkeypatch.delenv("CEKI_API_URL", raising=False)
+    monkeypatch.setattr(cli_mod, "_health", lambda *a, **k: {
+        "ok": True, "pid": 555, "api_url": "https://dev-api.example.test",
+    })
+    killed = []
+    monkeypatch.setattr(cli_mod.os, "kill", lambda pid, sig: killed.append(pid))
+    rc = cli_mod._cmd_daemon_stop()
+    assert rc == 6
+    assert killed == []
+    out = capsys.readouterr()
+    assert "another contour" in (out.err + out.out)
+
+
+def test_unit_content_carries_contour_env(monkeypatch, tmp_path):
+    from ceki_sdk import _autoupdater as au
+
+    monkeypatch.setenv("CEKI_HOME", str(tmp_path / "dev-home"))
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "18778")
+    monkeypatch.setenv("CEKI_API_URL", "https://dev-api.example.test")
+    monkeypatch.setenv("CEKI_RELAY_URL", "wss://dev-relay.example.test/ws/agent")
+    content = au.unit_content("/usr/bin/python3", 900)
+    assert "Environment=CEKI_HOME=" in content
+    assert "Environment=CEKI_DAEMON_PORT=18778" in content
+    assert "Environment=CEKI_API_URL=https://dev-api.example.test" in content
+    assert "Environment=CEKI_RELAY_URL=wss://dev-relay.example.test/ws/agent" in content
+
+
+def test_restart_sdk_daemon_uses_own_interpreter(monkeypatch):
+    from ceki_sdk import _autoupdater as au
+
+    calls: list[list[str]] = []
+
+    class _R:
+        returncode = 0
+
+    def fake_run(cmd, **_k):
+        calls.append(cmd)
+        return _R()
+
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    assert au.restart_sdk_daemon() is True
+    assert calls[0][:3] == [au.sys.executable, "-m", "ceki_sdk.cli"]
+    assert "daemon" in calls[0] and "restart" in calls[0]

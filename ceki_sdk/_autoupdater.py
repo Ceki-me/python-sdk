@@ -138,12 +138,17 @@ def daemon_session_count() -> int | None:
     try:
         import httpx
 
+        from .daemon import same_contour
+
         port = int(os.environ.get("CEKI_DAEMON_PORT", "18777"))
         r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5.0)
         if r.status_code != 200:
             return None
         data = r.json()
         if data.get("ok") is not True:
+            return None
+        # A daemon of another contour is not ours to count or disturb.
+        if not same_contour(data):
             return None
         sessions = data.get("sessions")
         return int(sessions) if isinstance(sessions, int) else None
@@ -184,8 +189,14 @@ def install_python_package(version: str, pythons: list[Path] | None = None) -> d
 
 
 def restart_sdk_daemon() -> bool:
+    """Restart the daemon with THIS interpreter and module — never the `ceki`
+    on PATH (in a dev contour that is the prod install, and `daemon restart`
+    would hit the prod daemon)."""
     try:
-        r = subprocess.run(["ceki", "daemon", "restart"], capture_output=True, timeout=30)
+        r = subprocess.run(
+            [sys.executable, "-m", "ceki_sdk.cli", "daemon", "restart"],
+            capture_output=True, timeout=30,
+        )
         return r.returncode == 0
     except Exception:
         return False
@@ -511,9 +522,25 @@ def systemd_available() -> bool:
     return Path("/run/systemd/system").exists()
 
 
-def unit_content(python: str, interval_sec: int) -> str:
+def unit_env_lines(env: dict[str, str] | None = None) -> list[str]:
+    """Contour env for the unit: CEKI_HOME + port + API/relay URLs (when set)."""
     from ._state import ceki_home
 
+    src = env if env is not None else dict(os.environ)
+    lines = [
+        "Environment=CEKI_AUTOUPDATER=1",
+        f"Environment=CEKI_HOME={ceki_home()}",
+        f"Environment=CEKI_DAEMON_PORT={src.get('CEKI_DAEMON_PORT') or '18777'}",
+    ]
+    for key in ("CEKI_API_URL", "CEKI_RELAY_URL", "CEKI_CHAT_URL"):
+        v = (src.get(key) or "").strip()
+        if v:
+            lines.append(f"Environment={key}={v}")
+    return lines
+
+
+def unit_content(python: str, interval_sec: int) -> str:
+    env_lines = "\n".join(unit_env_lines())
     return (
         "[Unit]\n"
         "Description=ceki SDK + provider image autoupdater\n"
@@ -523,8 +550,7 @@ def unit_content(python: str, interval_sec: int) -> str:
         f"ExecStart={python} -m ceki_sdk.cli autoupdater run --interval {interval_sec}\n"
         "Restart=always\n"
         "RestartSec=30\n"
-        "Environment=CEKI_AUTOUPDATER=1\n"
-        f"Environment=CEKI_HOME={ceki_home()}\n\n"
+        f"{env_lines}\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )

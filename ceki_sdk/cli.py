@@ -245,6 +245,17 @@ def _live_daemon_pid() -> int | None:
 
 def _cmd_daemon_stop() -> int:
     """Stop the daemon by sending SIGTERM to the process that owns the port."""
+    health = _health(daemon_port())
+    if health and health.get("ok") is True:
+        from .daemon import same_contour
+
+        if not same_contour(health):
+            _err(
+                f"daemon on this port serves {health.get('api_url')} (another contour) "
+                "— not stopping it",
+                "daemon",
+            )
+            return 6
     pid = _live_daemon_pid()
     if pid is None:
         # Nothing answers /health. The pid file (if any) may name a recycled
@@ -277,6 +288,16 @@ def _cmd_daemon_stop() -> int:
 
 def _cmd_daemon_status() -> int:
     """Show daemon status (health-first — survives a lost PID file)."""
+    raw_health = _health(daemon_port())
+    if raw_health and raw_health.get("ok") is True and not is_running():
+        from .daemon import same_contour
+
+        print(
+            f"daemon on {DAEMON_HOST}:{daemon_port()} answers, but serves another contour "
+            f"(api_url={raw_health.get('api_url')}, "
+            f"same_contour={same_contour(raw_health)}) — ignored"
+        )
+        return 0
     if is_running():
         pid = "?"
         if _pid_file().exists():
@@ -296,6 +317,12 @@ def _cmd_daemon_status() -> int:
         print(f"  cli version: {wanted}")
         print(f"  stale:       {running != wanted}")
         print(f"  sessions:    {sessions if sessions is not None else 'unknown'}")
+        from .daemon import same_contour
+
+        api_url = (health or {}).get("api_url")
+        if api_url:
+            print(f"  api_url:     {api_url}")
+        print(f"  same_contour: {same_contour(health)}")
     else:
         print("daemon is not running")
     return 0
