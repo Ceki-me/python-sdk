@@ -13,7 +13,6 @@ entry point.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import signal
@@ -21,9 +20,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-from .daemon import DAEMON_HOST, _effective_pid_file, _health, daemon_port, same_contour
+from .daemon import _effective_pid_file, _health, daemon_port, same_contour
 
 log = logging.getLogger(__name__)
 

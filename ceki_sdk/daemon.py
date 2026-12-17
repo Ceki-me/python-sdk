@@ -19,12 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import ConnectOptions, connect
+from . import ConnectOptions, _holders, connect
 from ._browser import _unwrap_screenshot_data
 from ._client import Client
 from ._config import default_api_url
 from ._exceptions import ConnectionLost, SessionNotFound
-from . import _holders
 
 #: Version of the SDK this process loaded. Read from the package metadata (not
 #: a literal) so it always matches what ``ceki --version`` reports; the whole
@@ -730,7 +729,9 @@ class DaemonServer:
         try:
             self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
         except OSError as exc:
-            if getattr(exc, "errno", None) == errno.EADDRINUSE and not os.environ.get("CEKI_DAEMON_PORT"):
+            if getattr(exc, "errno", None) == errno.EADDRINUSE and not os.environ.get(
+                "CEKI_DAEMON_PORT"
+            ):
                 self.port = self._pick_free_port()
                 self._httpd = ThreadingHTTPServer((self.host, self.port), DaemonHTTPHandler)
             else:

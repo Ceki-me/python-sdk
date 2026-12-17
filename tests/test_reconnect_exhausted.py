@@ -15,12 +15,9 @@ import asyncio
 import httpx
 import pytest
 
-from ceki_sdk import ConnectOptions
-from ceki_sdk._client import Client
 from ceki_sdk._browser import Browser
+from ceki_sdk._client import Client
 from ceki_sdk._models import Match
-
-from .conftest import MockRelayServer
 
 
 @pytest.fixture(autouse=True)

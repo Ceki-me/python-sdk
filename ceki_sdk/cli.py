@@ -17,6 +17,12 @@ import httpx
 
 from . import ConnectOptions, connect
 from ._browser import _unwrap_screenshot_data
+from ._daemon_sync import (
+    on_disk_version,
+    restart_daemon,
+    running_version,
+    sync_daemon_version,
+)
 from ._exceptions import (
     AuthFailed,
     CaptchaTimeoutError,
@@ -40,12 +46,6 @@ from .daemon import (
     _health_ok,
     daemon_port,
     is_running,
-)
-from ._daemon_sync import (
-    on_disk_version,
-    restart_daemon,
-    running_version,
-    sync_daemon_version,
 )
 
 
