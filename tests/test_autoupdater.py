@@ -6,6 +6,11 @@ from ceki_sdk import _autoupdater as au
 from ceki_sdk import _provider as prov
 
 
+def _no_log(*_a, **_k):
+    """Keep tests from writing to the real ~/.ceki/autoupdater.log."""
+    return None
+
+
 def _spec(**over):
     base = {
         "name": "provider-40640",
@@ -159,6 +164,7 @@ def test_tick_updates_sdk_only_when_daemon_idle():
     with patch.object(au, "installed_version", return_value="2.43.0"), \
          patch.object(au, "latest_pypi_version", return_value="2.44.0"), \
          patch.object(au, "daemon_session_count", return_value=2), \
+         patch.object(au, "log_line", side_effect=_no_log), \
          patch.object(au, "install_python_package") as install:
         rep = au.tick(skip_providers=True)
     assert install.called is False
@@ -170,6 +176,7 @@ def test_tick_updates_sdk_when_idle():
     with patch.object(au, "installed_version", return_value="2.43.0"), \
          patch.object(au, "latest_pypi_version", return_value="2.44.0"), \
          patch.object(au, "daemon_session_count", return_value=0), \
+         patch.object(au, "log_line", side_effect=_no_log), \
          patch.object(
              au, "install_python_package",
              return_value={"ok": True, "envs": ["/x"], "errors": []},
@@ -185,6 +192,7 @@ def test_tick_skips_when_up_to_date():
     with patch.object(au, "installed_version", return_value="2.43.0"), \
          patch.object(au, "latest_pypi_version", return_value="2.43.0"), \
          patch.object(au, "daemon_session_count", return_value=0), \
+         patch.object(au, "log_line", side_effect=_no_log), \
          patch.object(au, "install_python_package") as install:
         rep = au.tick(skip_providers=True)
     assert install.called is False
