@@ -32,13 +32,33 @@ from ._state import (
     save_session,
     update_last_seen_ts,
 )
-from .daemon import DAEMON_HOST, PID_FILE, _health, _health_ok, daemon_port, is_running
+from .daemon import (
+    DAEMON_HOST,
+    PID_FILE,
+    _effective_pid_file,
+    _health,
+    _health_ok,
+    daemon_port,
+    is_running,
+)
 from ._daemon_sync import (
     on_disk_version,
     restart_daemon,
     running_version,
     sync_daemon_version,
 )
+
+
+def _pid_file() -> Path:
+    """PID file for the current daemon port.
+
+    ``ceki_sdk.cli._pid_file()`` may be overridden (tests, operator); otherwise
+    resolve the per-port file so two daemons on one host cannot overwrite each
+    other's pointer.
+    """
+    if PID_FILE != Path("/tmp/ceki-daemon.pid"):
+        return PID_FILE
+    return _effective_pid_file(daemon_port())
 
 
 def _out(data: Any) -> None:
@@ -158,7 +178,7 @@ async def _daemon_request(
                 raise CekiError(body.get("error", "daemon error"))
             return True, body.get("result")
     except httpx.ConnectError:
-        PID_FILE.unlink(missing_ok=True)
+        _pid_file().unlink(missing_ok=True)
         return False, None  # stale PID → clean fallback
     except httpx.TimeoutException:
         raise CekiError("daemon not responding (timeout), start daemon first")
@@ -173,9 +193,9 @@ def _cmd_daemon_start() -> int:
     """Start the daemon as a detached subprocess."""
     if is_running():
         pid = "?"
-        if PID_FILE.exists():
+        if _pid_file().exists():
             try:
-                pid = PID_FILE.read_text().strip()
+                pid = _pid_file().read_text().strip()
             except OSError:
                 pass
         print(f"daemon already running (pid {pid})")
@@ -230,8 +250,8 @@ def _cmd_daemon_stop() -> int:
         # Nothing answers /health. The pid file (if any) may name a recycled
         # pid — signalling it could kill an unrelated process, so only clear
         # the file.
-        if PID_FILE.exists():
-            PID_FILE.unlink(missing_ok=True)
+        if _pid_file().exists():
+            _pid_file().unlink(missing_ok=True)
             print("daemon is not running (stale PID file removed)", file=sys.stderr)
         else:
             print("daemon is not running", file=sys.stderr)
@@ -248,7 +268,7 @@ def _cmd_daemon_stop() -> int:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        PID_FILE.unlink(missing_ok=True)
+        _pid_file().unlink(missing_ok=True)
         print("daemon killed (SIGKILL)")
     except (ValueError, OSError) as e:
         print(f"daemon stop: {e}", file=sys.stderr)
@@ -259,9 +279,9 @@ def _cmd_daemon_status() -> int:
     """Show daemon status (health-first — survives a lost PID file)."""
     if is_running():
         pid = "?"
-        if PID_FILE.exists():
+        if _pid_file().exists():
             try:
-                pid = PID_FILE.read_text().strip()
+                pid = _pid_file().read_text().strip()
             except OSError:
                 pass
         port = daemon_port()
@@ -2380,7 +2400,9 @@ def main() -> None:
     # register a host service — the helper checks both (site-packages only).
     if args.command != "autoupdater" and os.environ.get("CEKI_AUTOUPDATER_DISABLE") != "1":
         try:
-            marker = Path.home() / ".ceki" / ".autoupdater-installed"
+            from ._state import ceki_home
+
+            marker = ceki_home() / ".autoupdater-installed"
             if not marker.exists():
                 from . import _autoupdater as _au
 

@@ -1,11 +1,24 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_STATE_DIR = Path.home() / ".ceki" / "sessions"
+
+def ceki_home() -> Path:
+    """Root directory for SDK state (sessions, holders, providers, logs).
+
+    ``CEKI_HOME`` overrides the default ``~/.ceki`` so two contours (prod and
+    dev) on one host keep separate state: session ids and provider registries
+    come from different databases and would otherwise collide.
+    """
+    override = (os.environ.get("CEKI_HOME") or "").strip()
+    return Path(override) if override else Path.home() / ".ceki"
+
+
+_STATE_DIR = ceki_home() / "sessions"
 
 
 def _ensure_dir() -> None:

@@ -360,6 +360,27 @@ pip install ceki-sdk
 | Variable | Required | Purpose |
 |---|---|---|
 | `CEKI_API_KEY` | yes | Agent token (`ag_...`) |
+| `CEKI_HOME` | no | State root (default `~/.ceki`): sessions, holders, `providers.json`, autoupdater log/marker |
+| `CEKI_DAEMON_PORT` | no | Daemon port (default `18777`) — set per contour |
+| `CEKI_API_URL` / `CEKI_RELAY_URL` | no | API/relay base URLs (default prod) — set for a dev contour |
+
+#### Prod and dev on one host
+
+A daemon rents through the URL it was started with, so a CLI must not route
+at a daemon of another contour. The daemon reports its contour in `/health`
+(`api_url`) and the CLI ignores a daemon whose `api_url` differs from its own.
+
+Give a dev contour its own state directory, port and URLs:
+
+```bash
+export CEKI_HOME=$HOME/.ceki-dev
+export CEKI_DAEMON_PORT=18778
+export CEKI_API_URL=https://dev-api.example.test
+export CEKI_RELAY_URL=wss://dev-relay.example.test/ws/agent
+```
+
+Prod needs nothing — the defaults are prod. The autoupdater unit is also
+derived from `CEKI_HOME`, so a dev autoupdater never fights the prod unit.
 
 ### Quick start
 

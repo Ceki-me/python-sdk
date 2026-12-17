@@ -37,6 +37,28 @@ UPDATE_WAIT_SEC = 300
 MAX_ATTEMPTS_PER_DIGEST = 3
 UNIT_NAME = "ceki-autoupdater.service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
+
+
+def unit_name_for(home: Path | None = None) -> str:
+    """Systemd unit for the current contour.
+
+    Prod (``~/.ceki``) keeps the base name; any other ``CEKI_HOME`` gets its
+    own unit (``ceki-autoupdater-<hash>.service``) so a dev autoupdater never
+    fights the prod one over the same unit or the same SDK package.
+    """
+    from ._state import ceki_home
+
+    h = (home or ceki_home())
+    if h.resolve() == (Path.home() / ".ceki").resolve():
+        return UNIT_NAME
+    hv = 0
+    for ch in str(h):
+        hv = (hv * 31 + ord(ch)) & 0xFFFFFFFF
+    return f"ceki-autoupdater-{hv:08x}.service"
+
+
+def unit_path_for(home: Path | None = None) -> Path:
+    return Path("/etc/systemd/system") / unit_name_for(home)
 DEFAULT_API_URL = "https://api.ceki.me"
 NPM_REGISTRY = "https://registry.npmjs.org/@ceki/sdk/latest"
 PYPI_REGISTRY = "https://pypi.org/pypi/ceki-sdk/json"
@@ -48,7 +70,9 @@ def _now_iso() -> str:
 
 def log_line(msg: str) -> None:
     try:
-        d = Path.home() / ".ceki"
+        from ._state import ceki_home
+
+        d = ceki_home()
         d.mkdir(parents=True, exist_ok=True)
         with (d / "autoupdater.log").open("a") as f:
             f.write(f"{_now_iso()} {msg}\n")
@@ -127,40 +151,14 @@ def daemon_session_count() -> int | None:
         return None
 
 
-def find_python_envs() -> list[Path]:
-    """Best-effort discovery of python interpreters with ceki-sdk installed."""
-    found: list[Path] = []
-    here = Path(sys.executable)
-    if here.exists():
-        found.append(here)
-
-    candidates: list[str] = []
-    for base in (Path.home() / ".venv", Path.home() / "venv", Path("/tmp")):
-        if not base.exists():
-            continue
-        try:
-            for child in base.iterdir():
-                py = child / "bin" / "python"
-                if py.exists():
-                    candidates.append(str(py))
-        except Exception:
-            continue
-    for p in candidates:
-        try:
-            r = subprocess.run(
-                [p, "-c", "import ceki_sdk"],
-                capture_output=True, timeout=10,
-            )
-            if r.returncode == 0 and Path(p) not in found:
-                found.append(Path(p))
-        except Exception:
-            continue
-    return found
-
-
 def install_python_package(version: str, pythons: list[Path] | None = None) -> dict[str, Any]:
-    """``pip install -U ceki-sdk==version`` into all found environments."""
-    envs = pythons if pythons is not None else find_python_envs()
+    """``pip install -U ceki-sdk==version`` into this SDK's own interpreter.
+
+    Only the environment the autoupdater runs in — one contour, one env. Other
+    venvs on the host are left alone (a dev venv must not be upgraded by the
+    prod service and vice versa).
+    """
+    envs = pythons if pythons is not None else [Path(sys.executable)]
     errors: list[str] = []
     ok_envs: list[str] = []
     for py in envs:
@@ -514,6 +512,8 @@ def systemd_available() -> bool:
 
 
 def unit_content(python: str, interval_sec: int) -> str:
+    from ._state import ceki_home
+
     return (
         "[Unit]\n"
         "Description=ceki SDK + provider image autoupdater\n"
@@ -523,7 +523,8 @@ def unit_content(python: str, interval_sec: int) -> str:
         f"ExecStart={python} -m ceki_sdk.cli autoupdater run --interval {interval_sec}\n"
         "Restart=always\n"
         "RestartSec=30\n"
-        "Environment=CEKI_AUTOUPDATER=1\n\n"
+        "Environment=CEKI_AUTOUPDATER=1\n"
+        f"Environment=CEKI_HOME={ceki_home()}\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
@@ -535,27 +536,31 @@ def install_service(*, interval_sec: int = DEFAULT_INTERVAL_SEC) -> dict[str, An
             "ok": False,
             "detail": "systemd not available — run `ceki autoupdater run` under your supervisor",
         }
+    unit_path = unit_path_for()
+    unit_name = unit_name_for()
     try:
-        UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        UNIT_PATH.write_text(unit_content(sys.executable, interval_sec))
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
+        unit_path.write_text(unit_content(sys.executable, interval_sec))
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "detail": f"cannot write {UNIT_PATH}: {e}"}
+        return {"ok": False, "detail": f"cannot write {unit_path}: {e}"}
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    r = subprocess.run(["systemctl", "enable", "--now", UNIT_NAME], capture_output=True)
+    r = subprocess.run(["systemctl", "enable", "--now", unit_name], capture_output=True)
     if r.returncode != 0:
         return {"ok": False, "detail": f"systemctl enable: {r.stderr.decode().strip()}"}
-    return {"ok": True, "detail": f"installed {UNIT_NAME}"}
+    return {"ok": True, "detail": f"installed {unit_name}"}
 
 
 def uninstall_service() -> dict[str, Any]:
+    unit_path = unit_path_for()
+    unit_name = unit_name_for()
     if systemd_available():
-        subprocess.run(["systemctl", "disable", "--now", UNIT_NAME], capture_output=True)
+        subprocess.run(["systemctl", "disable", "--now", unit_name], capture_output=True)
     try:
-        UNIT_PATH.unlink(missing_ok=True)
+        unit_path.unlink(missing_ok=True)
     except Exception:
         pass
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    return {"ok": True, "detail": f"removed {UNIT_NAME}"}
+    return {"ok": True, "detail": f"removed {unit_name}"}
 
 
 def is_installed_package() -> bool:
@@ -577,7 +582,7 @@ def lazy_ensure_installed() -> bool:
     """
     if not systemd_available() or not is_installed_package():
         return False
-    if UNIT_PATH.exists():
+    if unit_path_for().exists():
         return True
     return bool(install_service().get("ok"))
 
@@ -585,13 +590,17 @@ def lazy_ensure_installed() -> bool:
 def service_status() -> dict[str, Any]:
     active = "systemd unavailable"
     if systemd_available():
-        r = subprocess.run(["systemctl", "is-active", UNIT_NAME], capture_output=True, text=True)
+        r = subprocess.run(
+            ["systemctl", "is-active", unit_name_for()], capture_output=True, text=True
+        )
         active = (r.stdout or "").strip() or "unknown"
-    return {"unit": str(UNIT_PATH), "active": active, "version": installed_version()}
+    return {"unit": str(unit_path_for()), "active": active, "version": installed_version()}
 
 
 def tail_log(tail: int = 50) -> str:
-    p = Path.home() / ".ceki" / "autoupdater.log"
+    from ._state import ceki_home
+
+    p = ceki_home() / "autoupdater.log"
     if not p.exists():
         return ""
     lines = p.read_text(errors="replace").splitlines()

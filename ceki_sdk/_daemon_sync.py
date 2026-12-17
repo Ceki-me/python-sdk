@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .daemon import DAEMON_HOST, PID_FILE, _health, daemon_port
+from .daemon import DAEMON_HOST, _effective_pid_file, _health, daemon_port
 
 log = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ def restart_daemon(*, port: int | None = None) -> bool:
                 pass
             time.sleep(0.2)
 
-    PID_FILE.unlink(missing_ok=True)
+    _effective_pid_file(target_port).unlink(missing_ok=True)
 
     env = inherited if inherited is not None else dict(os.environ)
     cwd = env.get("PWD") or None

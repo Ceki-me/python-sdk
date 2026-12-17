@@ -32,7 +32,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-_HOLDER_DIR = Path.home() / ".ceki" / "holders"
+from ._state import ceki_home
+
+_HOLDER_DIR = ceki_home() / "holders"
 
 #: A claim older than this cannot be trusted: without a heartbeat it may
 #: describe a process that died and whose filesystem entry survived (containers

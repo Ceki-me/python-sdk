@@ -68,7 +68,9 @@ class ProviderError(Exception):
 
 
 def registry_path() -> Path:
-    return Path.home() / ".ceki" / "providers.json"
+    from ._state import ceki_home
+
+    return ceki_home() / "providers.json"
 
 
 def load_registry() -> list[dict[str, Any]]:
