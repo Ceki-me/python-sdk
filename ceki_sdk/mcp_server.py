@@ -27,7 +27,6 @@ from ._connect import ConnectOptions
 # ──────────────────────────────────────────────────────────────────────────
 
 _client: Client | None = None
-_client_error: Exception | None = None
 _browser: Any | None = None
 
 
@@ -67,11 +66,9 @@ async def _ensure_client() -> Client:
     which installs its own SIGINT/SIGTERM close handlers that would fight the
     stdio server's shutdown — see :func:`main`).
     """
-    global _client, _client_error
+    global _client
     if _client is not None:
         return _client
-    if _client_error is not None:
-        raise _client_error
     try:
         opts = _connect_options()
         _client = Client(
@@ -84,8 +81,10 @@ async def _ensure_client() -> Client:
         )
         await _client._connect()
         return _client
-    except Exception as exc:  # cache the failure so we don't retry on every call
-        _client_error = exc
+    except Exception:
+        # Do not cache the failure: a transient connect error used to poison
+        # the MCP server for its whole lifetime (no reconnect until restart).
+        _client = None
         raise
 
 

@@ -9,6 +9,13 @@ import pytest
 from ceki_sdk._vault import VaultSession
 from ceki_sdk.cli import _cmd_vault, build_parser
 
+
+@pytest.fixture(autouse=True)
+def _no_live_daemon(monkeypatch):
+    """Pin the daemon port to a closed one: these tests drive the one-shot
+    path, and a real daemon on the host would otherwise be contacted."""
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "1")
+
 # A decrypted vault envelope as GET /api/vault/sessions/{id} returns it.
 SAMPLE_DATA = {
     "fingerprint": {"userAgent": "Mozilla/5.0"},
