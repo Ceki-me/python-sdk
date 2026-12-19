@@ -9,6 +9,7 @@ from ceki_sdk._provider import (
     ProviderError,
     _env_map,
     _run_cmd,
+    build_run_args,
     resolve_image,
     resolve_token,
     run_provider,
@@ -220,3 +221,93 @@ def test_run_provider_keyboard_interrupt(monkeypatch):
          patch("ceki_sdk._provider.subprocess.call", side_effect=fake_call):
         code = run_provider(timeout=60)
     assert code == 130
+
+
+# ── daemon mode is the default, --app opts out ─────────────────────────────
+
+
+def _spec(**over):
+    base = {
+        "name": "provider-40640",
+        "token": "tok",
+        "schedule": 40640,
+        "runImage": DEFAULT_IMAGE,
+        "container": "ceki-provider-provider-40640",
+    }
+    base.update(over)
+    return base
+
+
+def test_build_run_args_defaults_to_daemon_when_flag_missing():
+    args = build_run_args(_spec())
+    assert "CEKI_DAEMON=1" in args
+
+
+def test_build_run_args_app_mode_writes_daemon_zero():
+    args = build_run_args(_spec(daemon=False, maxSessions=3, daemonPort=17890))
+    assert "CEKI_DAEMON=0" in args
+    # daemon knobs are not forwarded in app mode
+    assert not any(a.startswith("CEKI_DAEMON_MAX_SESSIONS") for a in args)
+    assert not any(a.startswith("CEKI_DAEMON_PORT") for a in args)
+
+
+def test_run_provider_defaults_to_daemon(monkeypatch, tmp_path):
+    _clean_provider_env(monkeypatch)
+    monkeypatch.setenv("CEKI_PROVIDER_TOKEN", "tok")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    docker_bin = "/usr/bin/docker"
+    runs: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == [docker_bin, "image", "inspect"]:
+            return Mock(returncode=0, stdout="")  # already present
+        if cmd[:2] == [docker_bin, "rm"]:
+            return Mock(returncode=0, stdout="")
+        raise AssertionError(f"unexpected run: {cmd}")
+
+    def fake_call(cmd, **kwargs):
+        runs.append(cmd)
+        return 0
+
+    with patch("ceki_sdk._provider.shutil.which", return_value=docker_bin), \
+         patch("ceki_sdk._provider.subprocess.run", side_effect=fake_run), \
+         patch("ceki_sdk._provider.subprocess.call", side_effect=fake_call):
+        assert run_provider() == 0
+
+    assert "CEKI_DAEMON=1" in runs[0]
+    import json as _json
+    reg = _json.loads((tmp_path / ".ceki" / "providers.json").read_text())
+    assert reg["providers"][0]["daemon"] is True
+
+
+def test_cli_provider_run_defaults_to_daemon():
+    from ceki_sdk.cli import build_parser
+
+    args = build_parser().parse_args(["provider", "run"])
+    assert args.app is False
+    assert args.daemon is False
+
+
+def test_cli_provider_app_flag():
+    from ceki_sdk.cli import build_parser
+
+    args = build_parser().parse_args(["provider", "run", "--app"])
+    assert args.app is True
+
+
+def test_cli_provider_run_passes_daemon_by_default_and_app_opts_out():
+    from ceki_sdk import cli as cli_mod
+
+    captured: list[dict] = []
+
+    def fake_run_provider(**kwargs):
+        captured.append(kwargs)
+        return 0
+
+    with patch("ceki_sdk._provider.run_provider", side_effect=fake_run_provider):
+        for argv in (["provider", "run"], ["provider", "run", "--app"]):
+            args = cli_mod.build_parser().parse_args(argv)
+            cli_mod._cmd_provider(args)
+
+    assert captured[0]["daemon"] is True
+    assert captured[1]["daemon"] is False
