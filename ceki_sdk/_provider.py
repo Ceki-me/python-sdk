@@ -13,12 +13,18 @@ Instances are always detached and recorded in ``~/.ceki/providers.json``:
 the absolute env-file path, extra ``--env`` overrides, proxy and daemon flags
 are kept so the autoupdater can recreate the container with the same settings.
 
+The provider runs in **daemon mode** (CEKI_DAEMON=1) by default: one
+long-lived provider-WS and a dedicated browser per incoming rent. Pass
+``--app`` to run the classic single-browser app launcher instead
+(CEKI_DAEMON=0). ``--daemon`` is still accepted as a no-op for backwards
+compatibility.
+
 CLI entry:
     ceki provider run --token TOKEN [--name N] [--image IMAGE]
                       [--source auto|hub|ghcr|build] [--build-dir DIR]
                       [--env-file PATH] [--env K=V]...
                       [--proxy URL] [--proxy-bypass EXTRA]
-                      [--daemon] [--max-sessions N] [--daemon-port N]
+                      [--app] [--max-sessions N] [--daemon-port N]
                       [--cdp-start N] [--display-start N] [--persist]
                       [--storage-key K] [--viewport WxH]
                       [--relay-url URL] [--api-url URL] [--verbose]
@@ -184,8 +190,12 @@ def build_run_args(spec: dict[str, Any]) -> list[str]:
         env[key] = str(value)
 
     put("CEKI_PROVIDER_TOKEN", spec["token"])
-    if spec.get("daemon"):
-        put("CEKI_DAEMON", "1")
+    # Daemon mode is the default; app mode is the opt-out. Always write the
+    # flag explicitly: -e beats --env-file, so an env file carrying
+    # CEKI_DAEMON=1 cannot override a deliberate --app run.
+    daemon_mode = bool(spec.get("daemon", True))
+    put("CEKI_DAEMON", "1" if daemon_mode else "0")
+    if daemon_mode:
         for key, field in (
             ("CEKI_DAEMON_MAX_SESSIONS", "maxSessions"),
             ("CEKI_DAEMON_PORT", "daemonPort"),
@@ -328,7 +338,7 @@ def run_provider(
     env: dict[str, str] | None = None,
     proxy: str | None = None,
     proxy_bypass: str | None = None,
-    daemon: bool = False,
+    daemon: bool = True,
     max_sessions: int | None = None,
     daemon_port: int | None = None,
     cdp_start: int | None = None,
@@ -340,6 +350,10 @@ def run_provider(
 ) -> int:
     """Pull and start the provider container in detached mode.
 
+    Daemon mode (``daemon=True``, the default) runs the multi-session
+    provider daemon; ``daemon=False`` (CLI ``--app``) runs the classic
+    single-browser app launcher.
+
     Returns 0 when the container was started (and recorded in the registry).
     """
     token_value = resolve_token(token)
@@ -347,7 +361,8 @@ def run_provider(
     source_value = resolve_source(source)
     docker = _docker()
 
-    # Legacy path: `--timeout` runs the app-mode container in the foreground.
+    # Legacy path: `--timeout` runs the app-mode container in the foreground
+    # (the daemon takes no --timeout argument; it stays an app-mode path).
     if timeout:
         if build:
             _build_image(build, image_value)
