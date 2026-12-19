@@ -13,7 +13,7 @@
 ## Env
 
 ```
-export CEKI_API_KEY=1|<sanctum-token>
+export CEKI_API_KEY='1|<sanctum-token>'   # quote it — the `|` is part of the token
 export CEKI_RELAY_URL=wss://browser.ceki.me/ws/agent
 export CEKI_ENV=dev
 export SCHEDULE_ID=42
