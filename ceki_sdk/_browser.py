@@ -1537,11 +1537,18 @@ class Browser:
                     log.debug("cdp: skip WS echo for DC-sent command id=%s", cmd_id)
                     return
                 self._pending_cdp.pop(cmd_id)
-                if msg.get("ok", True):
+                # Two error envelopes exist: the relay WS echo says
+                # ``{ok: false, error}``, while the extension's P2P DataChannel
+                # reply is ``{type: 'cdp-response', id, error}`` with NO ``ok``
+                # field. Reading only ``ok`` treated a DC failure (blocked
+                # method, no_session, cdp_unrecoverable) as success and
+                # resolved ``{}`` — a silent wrong answer that depended on
+                # which transport carried the command.
+                err = msg.get("error")
+                if msg.get("ok", True) and not err:
                     log.debug("_on_cdp_response: resolving future with OK")
                     fut.set_result(msg.get("result", {}))
                 else:
-                    err = msg.get("error", {})
                     log.debug("_on_cdp_response: resolving future with error %s", err)
                     fut.set_exception(Exception(f"CDP error {err}"))
         else:

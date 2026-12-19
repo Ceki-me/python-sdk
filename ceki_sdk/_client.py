@@ -50,6 +50,49 @@ HEARTBEAT_INTERVAL = 30.0
 HEARTBEAT_TIMEOUT = 90.0
 
 
+class _PendingRent:
+    """One in-flight ``rent()`` call.
+
+    A list of these (oldest first) replaces the event-id-keyed dict plus FIFO
+    queue: two rents for the same schedule (the idempotent resume makes that a
+    normal case on a shared daemon client) must not overwrite each other, and
+    ``rent_pending`` frames arriving out of order must not cross two callers'
+    event ids.
+    """
+
+    __slots__ = ("schedule_id", "event_id", "future")
+
+    def __init__(self, schedule_id: int | None, future: asyncio.Future[Match]) -> None:
+        self.schedule_id = schedule_id
+        self.event_id: str | None = None
+        self.future = future
+
+
+def _match_pending_rent(
+    pendings: list[_PendingRent], event_id: str, schedule_id: int | None,
+) -> int:
+    """Index of the pending rent a relay message belongs to, or -1.
+
+    An ``event_id`` bound to a *different* schedule means the ``rent_pending``
+    frames arrived out of order and the binding is crossed: trust
+    ``schedule_id`` over it. Otherwise event id is authoritative, then schedule
+    (oldest pending first: two workers renting one schedule get the same
+    session from the idempotent resume).
+    """
+    by_event = next(
+        (i for i, p in enumerate(pendings) if event_id and p.event_id == event_id), -1,
+    )
+    if by_event >= 0 and (not schedule_id or pendings[by_event].schedule_id == schedule_id):
+        return by_event
+    if schedule_id:
+        by_sched = next(
+            (i for i, p in enumerate(pendings) if p.schedule_id == schedule_id), -1,
+        )
+        if by_sched >= 0:
+            return by_sched
+    return by_event
+
+
 class Client:
     def __init__(
         self,
@@ -69,8 +112,8 @@ class Client:
         self._ws: websockets.WebSocketClientProtocol | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
-        self._pending_rents: dict[str, asyncio.Future[Match]] = {}
-        self._pending_rent_queue: list[asyncio.Future[Match]] = []
+        # In-flight rents, oldest first (see _PendingRent).
+        self._pending_rents: list[_PendingRent] = []
         self._pending_resumes: dict[str, asyncio.Future[dict]] = {}
         self._pending_attach: dict[int, asyncio.Future[Match]] = {}
         self._active_browsers: dict[str, Browser] = {}
@@ -83,6 +126,11 @@ class Client:
         # daemon uses it to drop the session from its registry and close the
         # shared WebSocket once the last session for a client is gone.
         self._on_session_ended: Callable[[str], Awaitable[None]] | None = None
+        # Optional hook invoked on a ``match`` that no rent() call is waiting
+        # for (the relay answered after the 90s rent timeout). The session is
+        # live and billing; a long-lived holder (the daemon) uses this to
+        # register it instead of leaving it unowned.
+        self._on_late_match: Callable[[Match], Awaitable[None]] | None = None
 
         # Vault HTTP surface (see ceki_sdk/_vault.py)
         from ._vault import ClientVault
@@ -287,7 +335,14 @@ class Client:
             mode = "incognito"  # subscription browsers have no main profile
 
         fut: asyncio.Future[Match] = asyncio.get_event_loop().create_future()
-        self._pending_rent_queue.append(fut)
+        # Register the pending BEFORE sending: the relay may answer while the
+        # send is still unwinding, and a message that finds no pending is lost
+        # (the caller would then wait out the full 90s). Each caller gets its
+        # own entry — two rents of one schedule must not overwrite each other.
+        pending = _PendingRent(
+            int(schedule_id) if schedule_id is not None else None, fut,
+        )
+        self._pending_rents.append(pending)
         msg: dict = {"type": "rent", "browser_id": schedule_id}
         if mode != "incognito":
             msg["mode"] = mode
@@ -297,20 +352,17 @@ class Client:
             msg["subscription_id"] = subscription_id
         if slot is not None:
             msg["slot"] = slot
-        await self._ws_send(msg)
+        try:
+            await self._ws_send(msg)
+        except Exception:
+            if pending in self._pending_rents:
+                self._pending_rents.remove(pending)
+            raise
         try:
             match = await asyncio.wait_for(fut, timeout=90)
         except asyncio.TimeoutError:
-            try:
-                self._pending_rent_queue.remove(fut)
-            except ValueError:
-                pass
-            # ``rent_pending`` already moved *fut* into ``_pending_rents`` keyed
-            # by the relay's event_id — drop it there too, or a long-running
-            # client (the daemon) accumulates a dead future per timed-out rent.
-            for eid, pfut in list(self._pending_rents.items()):
-                if pfut is fut:
-                    del self._pending_rents[eid]
+            if pending in self._pending_rents:
+                self._pending_rents.remove(pending)
             raise TimeoutError("rent timed out waiting for match")
 
         # Wait for THIS session's P2P transport to initialize before returning
@@ -556,6 +608,7 @@ class Client:
         self._p2p_gave_up.clear()
         for browser in list(self._active_browsers.values()):
             await browser.close()
+        self._reject_pending(ConnectionLost("Client closed"))
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
         if self._reader_task and not self._reader_task.done():
@@ -577,6 +630,11 @@ class Client:
         self._p2p_attempts.clear()
         self._p2p_gave_up.clear()
         self._active_browsers.clear()
+        # Reject what is in flight instead of leaving callers hanging forever:
+        # a rent/resume/attach waiting on this socket will never be answered
+        # now. Callers that want to retry (the daemon's _handle_rent) see
+        # ConnectionLost and start a fresh client.
+        self._reject_pending(ConnectionLost("Client disconnected"))
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
         if self._reader_task and not self._reader_task.done():
@@ -584,6 +642,21 @@ class Client:
         if self._ws:
             await self._ws.close()
         self._ws = None
+
+    def _reject_pending(self, exc: Exception) -> None:
+        """Fail every in-flight rent/resume/attach and clear their pending lists."""
+        for pending in list(self._pending_rents):
+            if not pending.future.done():
+                pending.future.set_exception(exc)
+        self._pending_rents.clear()
+        for fut in list(self._pending_resumes.values()):
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending_resumes.clear()
+        for fut in list(self._pending_attach.values()):
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending_attach.clear()
 
     # ──────────────────────────────────────────────────────────────────────────
     # Internal helpers
@@ -673,10 +746,10 @@ class Client:
                     err = AuthFailed(
                         f"ws closed with code {exc.rcvd.code}: {reason}"
                     )
-                    for fut in list(self._pending_rent_queue):
-                        if not fut.done():
-                            fut.set_exception(err)
-                    self._pending_rent_queue.clear()
+                    for pending in list(self._pending_rents):
+                        if not pending.future.done():
+                            pending.future.set_exception(err)
+                    self._pending_rents.clear()
                     return
                 if not self._closed and self.reconnect:
                     asyncio.create_task(self._reconnect_loop())
@@ -704,28 +777,57 @@ class Client:
             return
         if mtype == "rent_pending":
             server_event_id = msg.get("event_id")
-            if self._pending_rent_queue and server_event_id:
-                fut = self._pending_rent_queue.pop(0)
-                if not fut.done():
-                    self._pending_rents[str(server_event_id)] = fut
+            schedule_id = msg.get("schedule_id")
+            if self._pending_rents and server_event_id:
+                # The relay binds the event to a rent: schedule_id (when sent)
+                # says WHICH rent, so an out-of-order rent_pending cannot cross
+                # two callers' event ids. Without it the oldest unbound pending
+                # takes the event — the legacy shape.
+                target: _PendingRent | None = None
+                if schedule_id is not None:
+                    try:
+                        sched = int(schedule_id)
+                    except (TypeError, ValueError):
+                        sched = None
+                    if sched is not None:
+                        target = next(
+                            (p for p in self._pending_rents
+                             if p.schedule_id == sched and not p.event_id),
+                            None,
+                        )
+                if target is None:
+                    target = next((p for p in self._pending_rents if not p.event_id), None)
+                if target is not None:
+                    target.event_id = str(server_event_id)
             return
         if mtype == "rent.error":
             code = msg.get("code", "")
             message = msg.get("message", "rent failed")
             eid = msg.get("event_id")
             server_event_id = str(eid) if eid is not None else None
+            raw_sched = msg.get("schedule_id")
+            schedule_id_err: int | None = None
+            if raw_sched is not None:
+                try:
+                    schedule_id_err = int(raw_sched)
+                except (TypeError, ValueError):
+                    schedule_id_err = None
             from ._exceptions import ProviderOffline
             if code == "provider_offline":
                 exc_to_raise: Exception = ProviderOffline(message)
             else:
                 exc_to_raise = CekiError(message)
-            fut: asyncio.Future[Match] | None = None
-            if server_event_id:
-                fut = self._pending_rents.pop(server_event_id, None)
-            if fut is None and self._pending_rent_queue:
-                fut = self._pending_rent_queue.pop(0)
-            if fut and not fut.done():
-                fut.set_exception(exc_to_raise)
+            # Same attribution as match: event_id, then schedule, then the
+            # oldest pending (an early refund sometimes omits the event id).
+            idx = _match_pending_rent(
+                self._pending_rents, server_event_id or "", schedule_id_err,
+            )
+            if idx < 0 and self._pending_rents:
+                idx = 0
+            if idx >= 0:
+                pending = self._pending_rents.pop(idx)
+                if not pending.future.done():
+                    pending.future.set_exception(exc_to_raise)
             return
         if mtype == "match":
             if msg.get("requires_ack"):
@@ -735,12 +837,38 @@ class Client:
                 except Exception:
                     pass
             server_event_id = str(msg.get("event_id", ""))
-            fut = self._pending_rents.pop(server_event_id, None)
-            if fut and not fut.done():
-                fut.set_result(Match.model_validate(msg))
+            raw_sched = msg.get("schedule_id")
+            schedule_id_match: int | None = None
+            if raw_sched is not None:
+                try:
+                    schedule_id_match = int(raw_sched)
+                except (TypeError, ValueError):
+                    schedule_id_match = None
+            idx = _match_pending_rent(self._pending_rents, server_event_id, schedule_id_match)
+            matched = False
+            if idx >= 0:
+                pending = self._pending_rents.pop(idx)
+                if not pending.future.done():
+                    pending.future.set_result(Match.model_validate(msg))
+                    matched = True
 
             # Initiate P2P WebRTC after successful match
             session_id = msg.get("session_id", "")
+            if not matched and session_id and session_id not in self._active_browsers:
+                # No rent() call is waiting for this match: it arrived after
+                # the caller gave up (90s rent timeout). Hand it to the
+                # late-match hook so a billing rental is not left unowned.
+                handler = self._on_late_match
+                if handler is not None:
+                    try:
+                        async def _run_late(h=handler, m=msg):
+                            try:
+                                await h(Match.model_validate(m))
+                            except Exception as exc:
+                                log.error("late match hook failed: %s", exc)
+                        asyncio.create_task(_run_late())
+                    except Exception as exc:
+                        log.error("late match hook failed: %s", exc)
             if self._p2p_enabled and session_id:
                 asyncio.create_task(
                     self._init_p2p(session_id),
@@ -939,30 +1067,28 @@ class Client:
         else:
             exc = CekiError(f"relay error {code}: {msg_text}")
 
-        if server_event_id:
-            fut = self._pending_rents.pop(str(server_event_id), None)
-            if fut and not fut.done():
-                fut.set_exception(exc)
-                return
-
-        # Early error before rent_pending (e.g. -1014 rent failed, -1013 rate limit)
-        if self._pending_rent_queue:
-            fut = self._pending_rent_queue.pop(0)
-            if not fut.done():
-                fut.set_exception(exc)
+        raw_sched = msg.get("schedule_id")
+        schedule_id: int | None = None
+        if raw_sched is not None:
+            try:
+                schedule_id = int(raw_sched)
+            except (TypeError, ValueError):
+                schedule_id = None
+        idx = _match_pending_rent(self._pending_rents, str(server_event_id or ""), schedule_id)
+        if idx < 0 and self._pending_rents:
+            # Early error before rent_pending (e.g. -1014 rent failed, -1013
+            # rate limit): the oldest pending is the best guess.
+            idx = 0
+        if idx >= 0:
+            pending = self._pending_rents.pop(idx)
+            if not pending.future.done():
+                pending.future.set_exception(exc)
                 return
 
         log.error("unhandled relay error: %s", msg)
 
     def _fail_pending(self, exc: Exception) -> None:
-        for fut in list(self._pending_rent_queue):
-            if not fut.done():
-                fut.set_exception(exc)
-        self._pending_rent_queue.clear()
-        for fut in list(self._pending_rents.values()):
-            if not fut.done():
-                fut.set_exception(exc)
-        self._pending_rents.clear()
+        self._reject_pending(exc)
 
     async def _reconnect_loop(self) -> None:
         for attempt in range(MAX_RECONNECT_ATTEMPTS):

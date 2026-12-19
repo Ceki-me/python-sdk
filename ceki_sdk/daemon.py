@@ -290,7 +290,9 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         except SessionNotFound as e:
-            self._send_json(404, {"ok": False, "error": str(e)})
+            # `code` lets the CLI tell "this daemon has no such session" from
+            # "this daemon build does not know the route" — both are HTTP 404.
+            self._send_json(404, {"ok": False, "error": str(e), "code": "session_not_found"})
         except asyncio.TimeoutError:
             self._send_json(504, {"ok": False, "error": "timeout"})
         except Exception as e:
@@ -327,17 +329,7 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
         # live WS per rent and confusing relay cdp_response routing.
         daemon = self.server.daemon_server
 
-        async def _shared_client():
-            client = daemon._clients.get(api_key)
-            # A cached client may be closed already (WS torn down after the
-            # last session ended, or by a failed rent) — never reuse it.
-            if client is None or client._closed or client._ws is None:
-                client = await connect(api_key, _connect_options())
-                client._on_session_ended = daemon._on_session_ended
-                daemon._clients[api_key] = client
-            return client
-
-        client = await _shared_client()
+        client = await daemon._client_for(api_key)
         try:
             browser = await client.rent(
                 schedule, mode=mode, fingerprint=fp_data, vault=vault_arg,
@@ -349,13 +341,16 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
             # recv() never raises and pongs keep coming — neither the reader
             # nor the heartbeat notices.  Every rent through it hangs 90s and
             # 504s forever until the daemon restarts.  Drop the poisoned client
-            # and retry ONCE on a fresh connection.
+            # and retry ONCE on a fresh connection. The client's OTHER sessions
+            # are not discarded: `_client_for` re-attaches them on the
+            # replacement socket, so one worker's rent timeout does not knock
+            # every other worker's live rental out of the registry.
             log.warning(
                 "rent failed for %s (%s) — recreating shared client",
                 api_key, type(exc).__name__,
             )
             await daemon._drop_client(api_key, client)
-            client = await _shared_client()
+            client = await daemon._client_for(api_key)
             try:
                 browser = await client.rent(
                     schedule, mode=mode, fingerprint=fp_data, vault=vault_arg,
@@ -467,9 +462,10 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
 
     async def _handle_stop(self, params: dict) -> None:
         session_id = params.get("session_id", "")
-        browser = self.server.daemon_server._sessions.pop(session_id, None)
+        browser = self.server.daemon_server._sessions.get(session_id)
         if browser is None:
-            raise ValueError(f"session not found: {session_id}")
+            raise SessionNotFound(f"session not found: {session_id}")
+        self.server.daemon_server._sessions.pop(session_id, None)
         try:
             await browser.close()
         finally:
@@ -577,14 +573,73 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
         session_id = params.get("session_id", "")
         if not session_id:
             raise ValueError("session_id required")
-        browser = self.server.daemon_server._sessions.get(session_id)
-        if browser is None:
-            raise SessionNotFound(f"session not found: {session_id}")
-        return browser
+        return await self.server.daemon_server._session_for(session_id)
+
+    async def _handle_adopt(self, params: dict) -> dict:
+        """Take a session the daemon does not hold back under its wing.
+
+        The rental already exists on the relay (it was rented one-shot while
+        the daemon was not running, or its registry entry was lost); ``resume``
+        on the daemon's shared socket makes it commandable again and puts it
+        back into ``_sessions``, so the caller's next request succeeds.
+        """
+        session_id = params.get("session_id", "")
+        if not session_id:
+            raise ValueError("session_id required")
+        daemon = self.server.daemon_server
+        if session_id in daemon._sessions:
+            browser = await daemon._session_for(session_id)
+            return {"session_id": session_id, "adopted": False, "schedule_id": browser.schedule_id}
+        api_key = (
+            params.get("api_key")
+            or os.environ.get("CEKI_AGENT_TOKEN")
+            or os.environ.get("CEKI_API_KEY")
+        )
+        if not api_key:
+            raise ValueError("api_key required")
+        browser = await daemon._resume_once(session_id, api_key)
+        return {"session_id": session_id, "adopted": True, "schedule_id": browser.schedule_id}
+
+    async def _handle_chat_send_image(self, params: dict) -> dict:
+        browser = await self._resolve_browser(params)
+        file_path = params.get("file_path", "")
+        if not file_path:
+            raise ValueError("file_path required")
+        text = params.get("text")
+        if text:
+            await browser.chat.send(text)
+        result = await browser.chat.send_image(Path(file_path))
+        return {"message_id": result.get("message_id")}
+
+    async def _handle_wait(self, params: dict) -> dict:
+        session_id = params.get("session_id", "")
+        browser = await self._resolve_browser(params)
+        reason = await browser.wait_until_ended()
+        self.server.daemon_server._sessions.pop(session_id, None)
+        await self.server.daemon_server._maybe_disconnect_clients()
+        return {"ended": True, "reason": reason}
+
+    async def _handle_vault_apply(self, params: dict) -> dict:
+        browser = await self._resolve_browser(params)
+        vault_id = params.get("vault_id")
+        if vault_id is None:
+            raise ValueError("vault_id required")
+        await browser.vault.restore(int(vault_id))
+        return {"ok": True, "session_id": browser.session_id, "vault_session_id": int(vault_id)}
+
+    async def _handle_vault_save(self, params: dict) -> dict:
+        browser = await self._resolve_browser(params)
+        vid = await browser.vault.save(
+            label=params.get("label"),
+            include_session_storage=params.get("include_session_storage", True) is not False,
+            overwrite=bool(params.get("overwrite", False)),
+        )
+        return {"ok": True, "id": vid, "session_id": browser.session_id}
 
 
 _ENDPOINTS: dict[str, str] = {
     "/rent": "_handle_rent",
+    "/adopt": "_handle_adopt",
     "/navigate": "_handle_navigate",
     "/click": "_handle_click",
     "/type": "_handle_type",
@@ -597,6 +652,7 @@ _ENDPOINTS: dict[str, str] = {
     "/action": "_handle_action",
     "/stop": "_handle_stop",
     "/chat/send": "_handle_chat_send",
+    "/chat/send-image": "_handle_chat_send_image",
     "/chat/next": "_handle_chat_next",
     "/chat/history": "_handle_chat_history",
     "/cdp": "_handle_cdp",
@@ -604,6 +660,9 @@ _ENDPOINTS: dict[str, str] = {
     "/profile/import": "_handle_profile_import",
     "/upload": "_handle_upload",
     "/request-captcha": "_handle_request_captcha",
+    "/wait": "_handle_wait",
+    "/vault/apply": "_handle_vault_apply",
+    "/vault/save": "_handle_vault_save",
 }
 
 
@@ -639,6 +698,8 @@ class DaemonServer:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, Any] = {}
         self._clients: dict[str, Any] = {}
+        # Session ids whose re-attach (resume) is in flight.
+        self._reattaching: dict[str, asyncio.Future[Any]] = {}
         self._lock_fd: int | None = None
         self._lock_file = _effective_lock_file(self.port)
         # Per-rental budget when re-claiming a rental left by a dead daemon.
@@ -926,21 +987,124 @@ class DaemonServer:
             log.debug("disconnect shared client: %s", exc, exc_info=True)
 
     async def _drop_client(self, api_key: str, client: Any) -> None:
-        """Remove a poisoned shared client and drop its sessions.
+        """Remove a poisoned shared client from the cache.
 
         Called when a rent times out on a client whose WebSocket went half-dead
         (relay stopped routing without a close frame).  That WS can no longer
-        carry rent/match messages, so the client is dropped from the cache and
-        any sessions it owned are discarded — they are unreachable anyway.
+        carry rent/match messages, so the cached client must not be reused for
+        new rents.
+
+        It does NOT take the sessions with it.  All rentals of one API key
+        share this client, so a single failed rent used to wipe every other
+        worker's live rental out of the registry — the sessions stayed alive
+        and billing on the relay, and every command on them answered
+        ``session not found``.  Sessions are re-attached on the replacement
+        client by :meth:`_client_for` (via :meth:`_reattach_sessions`).
         """
         if self._clients.get(api_key) is client:
             self._clients.pop(api_key, None)
-        for sid in [
-            sid for sid, browser in self._sessions.items()
-            if browser._client is client
-        ]:
-            self._sessions.pop(sid, None)
         await self._disconnect_client(client)
+
+    async def _client_for(self, api_key: str) -> Any:
+        """A connected shared client for *api_key*, reused across rents."""
+        cached = self._clients.get(api_key)
+        ws = getattr(cached, "_ws", None) if cached is not None else None
+        if cached is not None and not cached._closed and ws is not None:
+            return cached
+        if cached is not None:
+            self._clients.pop(api_key, None)
+            # The old client is done either way: its reconnect (if any) would
+            # resume the sessions on a rival socket and take delivery back
+            # from the replacement below.
+            try:
+                await cached.disconnect()
+            except Exception:
+                pass
+        client = await connect(api_key, _connect_options())
+        client._on_session_ended = self._on_session_ended
+        client._on_late_match = lambda m, _k=api_key: self._on_late_match(_k, m)
+        self._clients[api_key] = client
+        # The key's sessions were on the old socket; the relay will not route
+        # to them until resumed on this one. Not awaited: a rent must not wait
+        # behind other sessions' resumes.
+        asyncio.create_task(self._reattach_sessions(api_key, client))
+        return client
+
+    async def _reattach_sessions(self, api_key: str, new_client: Any) -> None:
+        """Re-register every session this daemon holds onto *new_client*."""
+        orphans = [
+            (sid, browser) for sid, browser in list(self._sessions.items())
+            if getattr(browser, "_client", None) is not new_client
+            and getattr(getattr(browser, "_client", None), "api_key", None) == api_key
+        ]
+        if not orphans:
+            return
+        log.warning("re-attaching %d session(s) to a fresh client", len(orphans))
+        for sid, _ in orphans:
+            if self._sessions.get(sid) is not None and self._sessions[sid]._client is new_client:
+                continue
+            try:
+                browser = await self._resume_once(sid, api_key)
+                self._sessions[sid] = browser
+                log.info("re-attached session %s", sid)
+            except SessionNotFound:
+                self._sessions.pop(sid, None)
+            except Exception as exc:
+                log.warning("could not re-attach session %s: %s", sid, exc)
+
+    async def _resume_once(self, session_id: str, api_key: str) -> Any:
+        """Resume *session_id* on the key's current client, one at a time."""
+        inflight = self._reattaching.get(session_id)
+        if inflight is not None:
+            return await inflight
+        existing = self._sessions.get(session_id)
+        cached = self._clients.get(api_key)
+        if (existing is not None and cached is not None
+                and getattr(existing, "_client", None) is cached):
+            return existing
+
+        async def _do() -> Any:
+            client = await self._client_for(api_key)
+            browser = await client.resume(session_id)
+            self._sessions[session_id] = browser
+            return browser
+
+        task = asyncio.ensure_future(_do())
+        self._reattaching[session_id] = task
+        try:
+            return await task
+        finally:
+            if self._reattaching.get(session_id) is task:
+                self._reattaching.pop(session_id, None)
+
+    async def _session_for(self, session_id: str) -> Any:
+        """The registry entry for a session, healed onto the key's current client."""
+        browser = self._sessions.get(session_id)
+        if browser is None:
+            raise SessionNotFound(f"session not found: {session_id}")
+        api_key = getattr(getattr(browser, "_client", None), "api_key", None)
+        if not api_key:
+            return browser
+        cached = self._clients.get(api_key)
+        if cached is not None and browser._client is cached:
+            return browser
+        if getattr(browser, "_client", None) is not None and self._clients.get(api_key) is None:
+            # Client is mid-reconnect (or the key has no client yet); the
+            # browser's own client may recover it.
+            return browser
+        await self._resume_once(session_id, api_key)
+        return self._sessions.get(session_id, browser)
+
+    async def _on_late_match(self, api_key: str, match: Any) -> None:
+        """A match that arrived after the rent() call gave up on it."""
+        sid = str(match.session_id)
+        if not sid or sid in self._sessions:
+            return
+        try:
+            await self._resume_once(sid, api_key)
+            log.warning("registered late-matched session %s", sid)
+        except Exception as exc:
+            log.warning("could not register late-matched session %s: %s", sid, exc)
 
     async def _maybe_disconnect_clients(self) -> None:
         """Disconnect shared clients once the last session for them is gone.
