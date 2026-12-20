@@ -980,8 +980,15 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
         elif args.chat_action == "next":
             last_seen = get_last_seen_ts(args.session_id)
             msgs = await browser.chat.history(since=last_seen)
-            if msgs:
-                m = msgs[0]
+            # The chat service ignores `since` and returns the newest `limit`
+            # messages ASC — filter client-side so the same message is not
+            # returned on every call, and take the newest unread.
+            unread = [
+                m for m in msgs
+                if not m.deleted_at and (not last_seen or m.created_at > last_seen)
+            ]
+            if unread:
+                m = unread[-1]
                 update_last_seen_ts(args.session_id, m.created_at)
                 _out({"from": m.sender_id, "text": m.text, "ts": m.created_at})
             else:
@@ -990,6 +997,10 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
 
                 async def on_msg(msg):
                     nonlocal result_msg
+                    if result_msg:
+                        return
+                    if msg.deleted_at or (last_seen and msg.created_at <= last_seen):
+                        return
                     result_msg = {"from": msg.sender_id, "text": msg.text, "ts": msg.created_at}
                     got_msg.set()
 
@@ -1000,6 +1011,8 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
                     _out(result_msg)
                 except asyncio.TimeoutError:
                     _out(None)
+                finally:
+                    browser.chat.off_message(on_msg)
         elif args.chat_action == "history":
             since = None
             if args.since:
@@ -1282,24 +1295,43 @@ async def _cmd_vault(args: argparse.Namespace) -> None:
             # agent token would steal its relay delivery.
             from ._vault import normalize_profile_for_vault
 
-            if args.id is None and args.meta is None:
+            meta: dict[str, Any] | None = None
+            if args.meta is not None:
                 try:
-                    ok, result = await _daemon_request("/vault/save", {
-                        "session_id": args.session,
-                        "label": args.label,
-                        "include_session_storage": not args.no_session_storage,
-                        "overwrite": False,
-                    })
-                except SessionNotFound:
-                    raise
-                except CekiError as e:
-                    # A live daemon holds the key's relay socket; opening a
-                    # one-shot socket now would steal its delivery.
-                    _err(str(e), "daemon")
-                    sys.exit(6)
-                if ok and result is not None:
-                    _out({"ok": True, "id": result["id"], "session_id": args.session})
-                    return
+                    parsed_meta = json.loads(args.meta)
+                except json.JSONDecodeError as e:
+                    raise CekiError(f"--meta must be valid JSON object: {e}")
+                if not isinstance(parsed_meta, dict):
+                    raise CekiError("--meta must be a JSON object")
+                meta = parsed_meta
+            save_params: dict[str, Any] = {
+                "session_id": args.session,
+                "label": args.label or f"session {args.session}",
+                "include_session_storage": not args.no_session_storage,
+                "overwrite": args.id is not None,
+            }
+            if args.id is not None:
+                save_params["vault_id"] = int(args.id)
+            if meta is not None:
+                save_params["meta"] = meta
+            try:
+                ok, result = await _daemon_request("/vault/save", save_params)
+            except SessionNotFound:
+                raise
+            except CekiError as e:
+                # A live daemon holds the key's relay socket; opening a
+                # one-shot socket now would steal its delivery.
+                _err(str(e), "daemon")
+                sys.exit(6)
+            if ok and result is not None:
+                _out({
+                    "ok": True,
+                    "id": result["id"],
+                    "session_id": args.session,
+                    "action": "updated" if args.id is not None else "created",
+                    "label": args.label or f"session {args.session}",
+                })
+                return
             api_key = _get_api_key()
             client2, browser = await _resume_browser(api_key, args.session)
             try:
@@ -1597,6 +1629,27 @@ async def _cmd_upload(args: argparse.Namespace) -> None:
     if not file_path.is_file():
         _err(f"file not found: {args.file_path}")
         sys.exit(1)
+    # Try daemon IPC — the daemon holds this rental's relay socket
+    try:
+        params: dict[str, Any] = {
+            "session_id": args.session_id,
+            "selector": args.selector,
+            "file_path": str(file_path),
+        }
+        if args.filename:
+            params["filename"] = args.filename
+        mime_type = getattr(args, "mime_type", None)
+        if mime_type:
+            params["mime_type"] = mime_type
+        ok, result = await _daemon_request("/upload", params)
+        if ok:
+            _out(result)
+            return
+    except SessionNotFound:
+        raise
+    except CekiError as e:
+        _err(str(e), "daemon")
+        sys.exit(6)
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
@@ -1614,6 +1667,28 @@ async def _cmd_upload(args: argparse.Namespace) -> None:
 
 
 async def _cmd_request_captcha(args: argparse.Namespace) -> None:
+    # Try daemon IPC
+    try:
+        ok, result = await _daemon_request(
+            "/request-captcha",
+            {
+                "session_id": args.session_id,
+                "acceptance": args.acceptance,
+                "completion": args.completion,
+                "manual": bool(args.manual),
+            },
+            timeout=None,  # captcha wait can exceed the default HTTP timeout
+        )
+        if ok and result is not None:
+            _out(result)
+            if result.get("solved") is False:
+                sys.exit(1)
+            return
+    except SessionNotFound:
+        raise
+    except CekiError as e:
+        _err(str(e), "daemon")
+        sys.exit(6)
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:

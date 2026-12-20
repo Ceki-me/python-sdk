@@ -23,7 +23,7 @@ from . import ConnectOptions, _holders, connect
 from ._browser import _unwrap_screenshot_data
 from ._client import Client
 from ._config import default_api_url
-from ._exceptions import ConnectionLost, SessionNotFound
+from ._exceptions import CaptchaTimeoutError, ConnectionLost, SessionNotFound
 
 #: Version of the SDK this process loaded. Read from the package metadata (not
 #: a literal) so it always matches what ``ceki --version`` reports; the whole
@@ -482,14 +482,26 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
         timeout = params.get("timeout", 60)
         since = params.get("since") or browser._last_seen_ts
         msgs = await browser.chat.history(since=since)
-        if msgs:
-            m = msgs[0]
+        # The chat service ignores `since` and returns the newest `limit`
+        # messages ASC, so a message already seen comes back on every call.
+        # Filter client-side against `since` and take the newest of what is
+        # left (the last item — the list is oldest-first).
+        unread = [
+            m for m in msgs
+            if not m.deleted_at and (not since or m.created_at > since)
+        ]
+        if unread:
+            m = unread[-1]
             browser._last_seen_ts = m.created_at
             return {"from": m.sender_id, "text": m.text, "ts": m.created_at}
         got = asyncio.Event()
         result: dict = {}
 
         async def on_msg(msg):
+            if result:
+                return
+            if msg.deleted_at or (since and msg.created_at <= since):
+                return
             result["from"] = msg.sender_id
             result["text"] = msg.text
             result["ts"] = msg.created_at
@@ -502,6 +514,9 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
             return result
         except asyncio.TimeoutError:
             return None
+        finally:
+            # Drop the listener; otherwise every `chat next` leaves one behind.
+            browser.chat.off_message(on_msg)
 
     async def _handle_chat_history(self, params: dict) -> list[dict]:
         browser = await self._resolve_browser(params)
@@ -559,11 +574,20 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
     async def _handle_request_captcha(self, params: dict) -> dict:
         browser = await self._resolve_browser(params)
         auto = not params.get("manual", False)
-        result = await browser.request_captcha(
-            acceptance_timeout=params.get("acceptance", 60),
-            completion_timeout=params.get("completion", 120),
-            auto_accept=auto,
-        )
+        try:
+            result = await browser.request_captcha(
+                acceptance_timeout=params.get("acceptance", 60),
+                completion_timeout=params.get("completion", 120),
+                auto_accept=auto,
+            )
+        except CaptchaTimeoutError as e:
+            # Same shape the one-shot CLI path outputs on a timeout.
+            return {
+                "solved": False,
+                "cancel_reason": f"timeout:{e.phase}",
+                "child_event_id": None,
+                "correction_id": None,
+            }
         return result.to_dict()
 
     # ── session resolution ─────────────────────────────────────────────
@@ -633,6 +657,11 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
             label=params.get("label"),
             include_session_storage=params.get("include_session_storage", True) is not False,
             overwrite=bool(params.get("overwrite", False)),
+            meta=params.get("meta") if isinstance(params.get("meta"), dict) else None,
+            vault_id=(
+                int(params["vault_id"])
+                if params.get("vault_id") is not None else None
+            ),
         )
         return {"ok": True, "id": vid, "session_id": browser.session_id}
 
@@ -700,6 +729,8 @@ class DaemonServer:
         self._clients: dict[str, Any] = {}
         # Session ids whose re-attach (resume) is in flight.
         self._reattaching: dict[str, asyncio.Future[Any]] = {}
+        # Single-flight per API key for opening the shared client.
+        self._connecting: dict[str, asyncio.Future[Any]] = {}
         self._lock_fd: int | None = None
         self._lock_file = _effective_lock_file(self.port)
         # Per-rental budget when re-claiming a rental left by a dead daemon.
@@ -1011,24 +1042,44 @@ class DaemonServer:
         ws = getattr(cached, "_ws", None) if cached is not None else None
         if cached is not None and not cached._closed and ws is not None:
             return cached
-        if cached is not None:
-            self._clients.pop(api_key, None)
-            # The old client is done either way: its reconnect (if any) would
-            # resume the sessions on a rival socket and take delivery back
-            # from the replacement below.
-            try:
-                await cached.disconnect()
-            except Exception:
-                pass
-        client = await connect(api_key, _connect_options())
-        client._on_session_ended = self._on_session_ended
-        client._on_late_match = lambda m, _k=api_key: self._on_late_match(_k, m)
-        self._clients[api_key] = client
-        # The key's sessions were on the old socket; the relay will not route
-        # to them until resumed on this one. Not awaited: a rent must not wait
-        # behind other sessions' resumes.
-        asyncio.create_task(self._reattach_sessions(api_key, client))
-        return client
+        # Two parallel /rent on a cold daemon: the second caller must await
+        # the socket the first is opening instead of opening a rival one
+        # (the relay routes to the newest socket; the loser goes deaf).
+        inflight = self._connecting.get(api_key)
+        if inflight is not None:
+            return await inflight
+
+        async def _open() -> Any:
+            again = self._clients.get(api_key)
+            ws2 = getattr(again, "_ws", None) if again is not None else None
+            if again is not None and not again._closed and ws2 is not None:
+                return again
+            if again is not None:
+                self._clients.pop(api_key, None)
+                # The old client is done either way: its reconnect (if any)
+                # would resume the sessions on a rival socket and take
+                # delivery back from the replacement below.
+                try:
+                    await again.disconnect()
+                except Exception:
+                    pass
+            client = await connect(api_key, _connect_options())
+            client._on_session_ended = self._on_session_ended
+            client._on_late_match = lambda m, _k=api_key: self._on_late_match(_k, m)
+            self._clients[api_key] = client
+            # The key's sessions were on the old socket; the relay will not
+            # route to them until resumed on this one. Not awaited: a rent
+            # must not wait behind other sessions' resumes.
+            asyncio.create_task(self._reattach_sessions(api_key, client))
+            return client
+
+        task = asyncio.ensure_future(_open())
+        self._connecting[api_key] = task
+        try:
+            return await task
+        finally:
+            if self._connecting.get(api_key) is task:
+                self._connecting.pop(api_key, None)
 
     async def _reattach_sessions(self, api_key: str, new_client: Any) -> None:
         """Re-register every session this daemon holds onto *new_client*."""

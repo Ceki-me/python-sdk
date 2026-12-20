@@ -185,3 +185,86 @@ async def test_chat_send_image_runs_on_the_held_browser():
     browser.chat.send.assert_awaited_once_with("caption")
     browser.chat.send_image.assert_awaited_once()
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_parallel_client_for_on_cold_daemon_opens_one_socket():
+    daemon = DaemonServer()
+    opened: list[Mock] = []
+
+    async def fake_connect(*a, **kw):
+        client = _make_client("key")
+        opened.append(client)
+        return client
+
+    with patch("ceki_sdk.daemon.connect", AsyncMock(side_effect=fake_connect)):
+        a, b, c = await asyncio.gather(
+            daemon._client_for("key"), daemon._client_for("key"), daemon._client_for("key"),
+        )
+
+    assert a is b is c
+    assert len(opened) == 1
+    assert daemon._clients["key"] is a
+
+
+@pytest.mark.asyncio
+async def test_chat_next_filters_seen_messages_and_removes_callback():
+    from ceki_sdk._models import ChatMessage
+
+    daemon = DaemonServer()
+    handler = _make_handler(daemon)
+    client = _make_client("key")
+
+    callbacks: list = []
+
+    class _Chat:
+        def on_message(self, cb):
+            callbacks.append(cb)
+
+        def off_message(self, cb):
+            callbacks.remove(cb)
+
+        async def history(self, since=None):
+            # The chat service ignores `since`: return the newest page ASC.
+            return [
+                ChatMessage.model_validate({"_id": "1", "topic_id": "t", "text": "old",
+                                            "created_at": "2026-12-19T08:00:00Z"}),
+                ChatMessage.model_validate({"_id": "2", "topic_id": "t", "text": "newer",
+                                            "created_at": "2026-12-19T09:00:00Z"}),
+            ]
+
+    browser = _make_browser("sess-chat", client)
+    browser.chat = _Chat()
+    daemon._sessions["sess-chat"] = browser
+
+    res = await handler._handle_chat_next({
+        "session_id": "sess-chat", "timeout": 1, "since": "2026-12-19T08:30:00Z",
+    })
+    assert res == {"from": None, "text": "newer", "ts": "2026-12-19T09:00:00Z"}
+    # Nothing unread relative to the new timestamp → waits, removes the cb.
+    res2 = await handler._handle_chat_next({
+        "session_id": "sess-chat", "timeout": 0.05, "since": "2026-12-19T09:00:00Z",
+    })
+    assert res2 is None
+    assert callbacks == []
+
+
+@pytest.mark.asyncio
+async def test_vault_save_forwards_meta_and_vault_id():
+    daemon = DaemonServer()
+    handler = _make_handler(daemon)
+    client = _make_client("key")
+    browser = _make_browser("sess-v", client)
+    browser.vault = Mock()
+    browser.vault.save = AsyncMock(return_value=42)
+    daemon._sessions["sess-v"] = browser
+
+    res = await handler._handle_vault_save({
+        "session_id": "sess-v", "label": "L", "include_session_storage": True,
+        "overwrite": True, "meta": {"k": "v"}, "vault_id": 7,
+    })
+    assert res == {"ok": True, "id": 42, "session_id": "sess-v"}
+    kwargs = browser.vault.save.await_args.kwargs
+    assert kwargs["meta"] == {"k": "v"}
+    assert kwargs["vault_id"] == 7
+    assert kwargs["overwrite"] is True
