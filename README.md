@@ -579,10 +579,17 @@ pulls and starts that image in **detached** mode and records the instance in
 `~/.ceki/providers.json` — env file path, extra env, proxy and daemon flags
 are remembered so updates recreate the container with the same settings.
 
+By default the provider runs in **daemon mode** (`CEKI_DAEMON=1`): one
+long-lived provider connection and a dedicated browser per incoming rent.
+Pass `--app` to run the classic single-browser app launcher instead
+(`CEKI_DAEMON=0`). Concurrent rentals cap comes from the schedule's
+`max_sessions` setting; `--max-sessions N` overrides it.
+
 ```bash
 export CEKI_PROVIDER_TOKEN=<one-time browser token from your dashboard>
 
-ceki provider run --daemon --max-sessions 3 --env-file ~/.ceki/p1.env
+ceki provider run --max-sessions 3 --env-file ~/.ceki/p1.env
+ceki provider run --app --env-file ~/.ceki/p1.env          # single-browser app mode
 ceki provider run --source build --build-dir ~/docker-browser   # local dev build
 ceki provider ls                      # registered instances
 ceki provider logs <name> --tail 100

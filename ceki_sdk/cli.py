@@ -455,7 +455,7 @@ def _cmd_provider(args: argparse.Namespace) -> int:
                 env=env_map,
                 proxy=getattr(args, "proxy", None),
                 proxy_bypass=getattr(args, "proxy_bypass", None),
-                daemon=bool(getattr(args, "daemon", False)),
+                daemon=not bool(getattr(args, "app", False)),
                 max_sessions=getattr(args, "max_sessions", None),
                 daemon_port=getattr(args, "daemon_port", None),
                 cdp_start=getattr(args, "cdp_start", None),
@@ -2633,7 +2633,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--proxy", help="Proxy URL for the rented browsers (CEKI_PROXY_URL)")
     p_run.add_argument("--proxy-bypass", dest="proxy_bypass", help="CEKI_PROXY_BYPASS_EXTRA")
     p_run.add_argument(
-        "--daemon", action="store_true", help="Run the provider in daemon mode (CEKI_DAEMON=1)"
+        "--app",
+        action="store_true",
+        help="Run the classic single-browser app launcher instead of daemon mode (CEKI_DAEMON=0)",
+    )
+    p_run.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Accepted for compatibility (daemon mode is the default)",
     )
     p_run.add_argument("--max-sessions", dest="max_sessions", type=int)
     p_run.add_argument("--daemon-port", dest="daemon_port", type=int)
