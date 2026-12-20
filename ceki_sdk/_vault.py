@@ -265,6 +265,8 @@ class BrowserVault:
         include_session_storage: bool = True,
         domains: list[str] | None = None,
         overwrite: bool = False,
+        meta: dict[str, Any] | None = None,
+        vault_id: int | None = None,
     ) -> int:
         """Snapshot the current browser into a vault session.
 
@@ -272,13 +274,24 @@ class BrowserVault:
         ``vault=<id>`` (a bound session), the snapshot overwrites that session
         (PUT). Otherwise a new session is created (POST). ``overwrite=True``
         forces a PUT against the bound id (no-op if no bound id).
+        ``vault_id`` names an explicit vault session to overwrite (the CLI's
+        ``--id``), instead of creating a new one.
         """
         profile = await self._browser.profile.export(
             include_session_storage=include_session_storage,
             domains=domains,
         )
         envelope = normalize_profile_for_vault(profile)
+        if isinstance(meta, dict):
+            existing = envelope.get("meta")
+            if isinstance(existing, dict):
+                existing.update(meta)
+            else:
+                envelope["meta"] = meta
         bound_id = getattr(self._browser, "_vault_session_id", None)
+        if vault_id is not None:
+            await self._client_vault.update(int(vault_id), envelope, label=label)
+            return int(vault_id)
         if overwrite or (bound_id is not None and not label):
             target = bound_id
             if target is None:

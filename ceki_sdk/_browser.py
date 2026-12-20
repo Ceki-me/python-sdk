@@ -765,17 +765,29 @@ class Browser:
         format: Literal["base64", "png"] = "base64",
         full_page: bool = False,
         timeout: float = 120.0,
+        cdp_format: Literal["png", "jpeg"] = "png",
+        quality: int | None = None,
     ) -> dict | bytes:
         """Take a screenshot.
 
         Args:
-            format: ``"base64"`` (default) returns CDP-shape dict, ``"png"`` returns raw PNG bytes.
+            format: ``"base64"`` (default) returns CDP-shape dict, ``"png"`` returns raw
+                image bytes (whatever the CDP format produced — see ``cdp_format``).
             full_page: If True, capture the entire scrollable page, not just the viewport.
             timeout: CDP timeout in seconds (default 120 — heavy pages like
                 signup.live.com routinely take 60+ seconds to capture, task 425).
+            cdp_format: image encoding requested from Chrome via
+                ``Page.captureScreenshot`` — ``"png"`` (default) or ``"jpeg"``.
+                CDP defaults to png when the param is absent, which is why a
+                ``--format jpeg`` CLI call used to write a PNG file.
+            quality: JPEG quality 0..100 (only meaningful for ``cdp_format="jpeg"``).
         """
         if format not in ("base64", "png"):
             raise ValueError(f"Unsupported format: {format!r}. Use 'base64' or 'png'.")
+        if cdp_format not in ("png", "jpeg"):
+            raise ValueError(
+                f"Unsupported cdp_format: {cdp_format!r}. Use 'png' or 'jpeg'.",
+            )
         if self._humanizer:
             await self._humanizer.before("screenshot")
 
@@ -783,7 +795,9 @@ class Browser:
         # tuning Chrome would otherwise run when the page is still painting
         # (signup.live.com lazy-loads frames for ~minutes). Combined with
         # the bumped timeout this turns 60s timeouts into sub-second captures.
-        params: dict[str, Any] = {"optimizeForSpeed": True}
+        params: dict[str, Any] = {"optimizeForSpeed": True, "format": cdp_format}
+        if cdp_format == "jpeg" and quality is not None:
+            params["quality"] = int(quality)
         if full_page:
             metrics = await self.send({"method": "Page.getLayoutMetrics"}, timeout=timeout)
             content = metrics.get("contentSize", {})
@@ -1537,11 +1551,18 @@ class Browser:
                     log.debug("cdp: skip WS echo for DC-sent command id=%s", cmd_id)
                     return
                 self._pending_cdp.pop(cmd_id)
-                if msg.get("ok", True):
+                # Two error envelopes exist: the relay WS echo says
+                # ``{ok: false, error}``, while the extension's P2P DataChannel
+                # reply is ``{type: 'cdp-response', id, error}`` with NO ``ok``
+                # field. Reading only ``ok`` treated a DC failure (blocked
+                # method, no_session, cdp_unrecoverable) as success and
+                # resolved ``{}`` — a silent wrong answer that depended on
+                # which transport carried the command.
+                err = msg.get("error")
+                if msg.get("ok", True) and not err:
                     log.debug("_on_cdp_response: resolving future with OK")
                     fut.set_result(msg.get("result", {}))
                 else:
-                    err = msg.get("error", {})
                     log.debug("_on_cdp_response: resolving future with error %s", err)
                     fut.set_exception(Exception(f"CDP error {err}"))
         else:

@@ -120,6 +120,10 @@ class BrowserChat:
     def on_message(self, callback: MessageCallback) -> None:
         self._message_callbacks.append(callback)
 
+    def off_message(self, callback: MessageCallback) -> None:
+        """Remove a callback registered with :meth:`on_message`."""
+        self._message_callbacks = [cb for cb in self._message_callbacks if cb is not callback]
+
     def on_read(self, callback: ReadCallback) -> None:
         self._read_callbacks.append(callback)
 

@@ -137,10 +137,52 @@ def _ensure_daemon() -> bool:
 # ── Daemon IPC ──────────────────────────────────────────────────────────────
 
 
+async def _adopt_session(session_id: str) -> bool:
+    """Ask the daemon to resume *session_id* on its shared client.
+
+    Returns True when the daemon now holds it. Raises SessionNotFound when
+    the relay says the rental is gone; raises CekiError for anything else
+    (an older daemon without ``/adopt``, or a transient failure).
+    """
+    api_key = os.environ.get("CEKI_AGENT_TOKEN") or os.environ.get("CEKI_API_KEY")
+    if not api_key:
+        raise CekiError(
+            "cannot re-attach session: neither CEKI_AGENT_TOKEN nor CEKI_API_KEY is set",
+        )
+    port = daemon_port()
+    url = f"http://{DAEMON_HOST}:{port}/adopt"
+    try:
+        async with httpx.AsyncClient() as http:
+            resp = await http.post(
+                url,
+                content=json.dumps({"session_id": session_id, "api_key": api_key}).encode(),
+                headers={"Content-Type": "application/json"},
+                timeout=120.0,
+            )
+            status = resp.status_code
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+    except httpx.ConnectError as e:
+        raise CekiError(f"daemon is not answering: {e}") from e
+    except httpx.HTTPError as e:
+        raise CekiError(f"daemon error: {e}") from e
+    if body.get("ok"):
+        return True
+    err_code = body.get("code")
+    message = body.get("error", "daemon error")
+    if err_code == "session_not_found":
+        raise SessionNotFound(message)
+    if status == 404 and not err_code:
+        raise CekiError(f"daemon cannot re-attach session {session_id} ({message})")
+    raise CekiError(f"could not re-attach session {session_id} ({message})")
+
+
 async def _daemon_request(
     path: str,
     params: dict[str, Any] | None = None,
-    timeout: float = 120.0,
+    timeout: float | None = 120.0,
 ) -> tuple[bool, Any]:
     """Send an IPC request to a running daemon.
 
@@ -175,7 +217,31 @@ async def _daemon_request(
             )
             body = resp.json()
             if not body.get("ok"):
-                raise CekiError(body.get("error", "daemon error"))
+                err_code = body.get("code")
+                message = body.get("error", "daemon error")
+                session_id = (params or {}).get("session_id")
+                if (
+                    path not in ("/adopt", "/rent")
+                    and session_id
+                    and (err_code == "session_not_found"
+                         or (resp.status_code == 404
+                             and "session not found" in str(message).lower()))
+                ):
+                    # The daemon does not know this session: re-attach it on
+                    # the daemon's own socket and retry the request once.
+                    await _adopt_session(str(session_id))
+                    async with httpx.AsyncClient() as http2:
+                        resp2 = await http2.post(
+                            url,
+                            content=json.dumps(params or {}).encode(),
+                            headers={"Content-Type": "application/json"},
+                            timeout=timeout,
+                        )
+                        body2 = resp2.json()
+                        if not body2.get("ok"):
+                            raise CekiError(body2.get("error", "daemon error"))
+                        return True, body2.get("result")
+                raise CekiError(message)
             return True, body.get("result")
     except httpx.ConnectError:
         _pid_file().unlink(missing_ok=True)
@@ -546,6 +612,8 @@ async def _cmd_rent(args: argparse.Namespace) -> None:
             })
             _out(result)
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -577,9 +645,18 @@ async def _cmd_rent(args: argparse.Namespace) -> None:
             "slot": slot_arg,
             "vault_session_id": getattr(browser, "_vault_session_id", None),
         })
+        leased = browser.session_id
     finally:
         if client._ws:
             await client.disconnect()
+    # The rental exists on the relay; if a daemon is up, let it hold the
+    # session so follow-up commands go through it instead of self-healing on
+    # first use.
+    try:
+        if _health_ok(daemon_port()):
+            await _adopt_session(leased)
+    except Exception:
+        pass
 
 
 def _warn_one_shot(operation: str) -> None:
@@ -620,6 +697,8 @@ async def _cmd_snapshot(args: argparse.Namespace) -> None:
                 update_last_seen_ts(args.session_id, result["ts"])
             _out({"screenshot": out_path, "chat": result.get("chat", []), "ts": result.get("ts")})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -663,6 +742,8 @@ async def _cmd_page(args: argparse.Namespace) -> None:
         if ok:
             _out(result)
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -689,6 +770,8 @@ async def _cmd_action(args: argparse.Namespace) -> None:
         if ok:
             _out(result)
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -719,6 +802,8 @@ async def _cmd_navigate(args: argparse.Namespace) -> None:
         if ok:
             _out(result)
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -751,6 +836,8 @@ async def _cmd_click(args: argparse.Namespace) -> None:
         if ok:
             _out({"ok": True, "pointer": [args.x, args.y]})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -782,6 +869,8 @@ async def _cmd_type(args: argparse.Namespace) -> None:
         if ok:
             _out({"ok": True})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -810,6 +899,8 @@ async def _cmd_scroll(args: argparse.Namespace) -> None:
         if ok:
             _out({"ok": True})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -865,6 +956,16 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
             if ok:
                 _out(result)
                 return
+        elif args.chat_action == "send-image":
+            params: dict[str, Any] = {"session_id": args.session_id, "file_path": args.image}
+            if args.text:
+                params["text"] = args.text
+            ok, result = await _daemon_request("/chat/send-image", params)
+            if ok:
+                _out({"ok": True, "message_id": result.get("message_id")})
+                return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -879,8 +980,15 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
         elif args.chat_action == "next":
             last_seen = get_last_seen_ts(args.session_id)
             msgs = await browser.chat.history(since=last_seen)
-            if msgs:
-                m = msgs[0]
+            # The chat service ignores `since` and returns the newest `limit`
+            # messages ASC — filter client-side so the same message is not
+            # returned on every call, and take the newest unread.
+            unread = [
+                m for m in msgs
+                if not m.deleted_at and (not last_seen or m.created_at > last_seen)
+            ]
+            if unread:
+                m = unread[-1]
                 update_last_seen_ts(args.session_id, m.created_at)
                 _out({"from": m.sender_id, "text": m.text, "ts": m.created_at})
             else:
@@ -889,6 +997,10 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
 
                 async def on_msg(msg):
                     nonlocal result_msg
+                    if result_msg:
+                        return
+                    if msg.deleted_at or (last_seen and msg.created_at <= last_seen):
+                        return
                     result_msg = {"from": msg.sender_id, "text": msg.text, "ts": msg.created_at}
                     got_msg.set()
 
@@ -899,6 +1011,8 @@ async def _cmd_chat(args: argparse.Namespace) -> None:
                     _out(result_msg)
                 except asyncio.TimeoutError:
                     _out(None)
+                finally:
+                    browser.chat.off_message(on_msg)
         elif args.chat_action == "history":
             since = None
             if args.since:
@@ -928,6 +1042,8 @@ async def _cmd_stop(args: argparse.Namespace) -> None:
             delete_session(args.session_id)
             _out({"ok": True})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -969,6 +1085,8 @@ async def _cmd_profile(args: argparse.Namespace) -> None:
             if ok:
                 _out({"ok": True})
                 return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -1000,8 +1118,10 @@ async def _cmd_profile(args: argparse.Namespace) -> None:
 
 
 async def _cmd_sessions(args: argparse.Namespace) -> None:
-    api_key = _get_api_key()
-    client = await connect(api_key, _connect_options())
+    # Plain HTTPS: no relay socket. Connecting here would be a second WS under
+    # the agent token and the relay routes to the newest socket — it would take
+    # delivery from a running daemon's rentals.
+    client = _vault_http_client()
     try:
         active = not getattr(args, "all", False)
         limit = getattr(args, "limit", 50)
@@ -1170,9 +1290,48 @@ async def _cmd_vault(args: argparse.Namespace) -> None:
             label = args.label or Path(args.path).name
         elif args.session:
             # Snapshot a live rental session, then normalize the exported
-            # profile exactly like BrowserVault.save would.
+            # profile exactly like BrowserVault.save would. Prefer the daemon:
+            # it already holds this rental's socket, and a second WS under the
+            # agent token would steal its relay delivery.
             from ._vault import normalize_profile_for_vault
 
+            meta: dict[str, Any] | None = None
+            if args.meta is not None:
+                try:
+                    parsed_meta = json.loads(args.meta)
+                except json.JSONDecodeError as e:
+                    raise CekiError(f"--meta must be valid JSON object: {e}")
+                if not isinstance(parsed_meta, dict):
+                    raise CekiError("--meta must be a JSON object")
+                meta = parsed_meta
+            save_params: dict[str, Any] = {
+                "session_id": args.session,
+                "label": args.label or f"session {args.session}",
+                "include_session_storage": not args.no_session_storage,
+                "overwrite": args.id is not None,
+            }
+            if args.id is not None:
+                save_params["vault_id"] = int(args.id)
+            if meta is not None:
+                save_params["meta"] = meta
+            try:
+                ok, result = await _daemon_request("/vault/save", save_params)
+            except SessionNotFound:
+                raise
+            except CekiError as e:
+                # A live daemon holds the key's relay socket; opening a
+                # one-shot socket now would steal its delivery.
+                _err(str(e), "daemon")
+                sys.exit(6)
+            if ok and result is not None:
+                _out({
+                    "ok": True,
+                    "id": result["id"],
+                    "session_id": args.session,
+                    "action": "updated" if args.id is not None else "created",
+                    "label": args.label or f"session {args.session}",
+                })
+                return
             api_key = _get_api_key()
             client2, browser = await _resume_browser(api_key, args.session)
             try:
@@ -1210,7 +1369,20 @@ async def _cmd_vault(args: argparse.Namespace) -> None:
     if action == "apply":
         vid = int(args.id)
         if args.session:
-            # Apply into an existing rental: resume + restore (session.configure).
+            # Apply into an existing rental: prefer the daemon's own socket.
+            try:
+                ok, result = await _daemon_request("/vault/apply", {
+                    "session_id": args.session,
+                    "vault_id": vid,
+                })
+            except SessionNotFound:
+                raise
+            except CekiError as e:
+                _err(str(e), "daemon")
+                sys.exit(6)
+            if ok and result is not None:
+                _out(result)
+                return
             api_key = _get_api_key()
             client2, browser = await _resume_browser(api_key, args.session)
             try:
@@ -1223,6 +1395,32 @@ async def _cmd_vault(args: argparse.Namespace) -> None:
         if args.schedule is None:
             raise CekiError("vault apply needs --session <id> or --schedule <id>")
         # Fresh rental with the vault profile restored on rent.
+        try:
+            ok, result = await _daemon_request("/rent", {
+                "schedule": args.schedule,
+                "mode": "incognito",
+                "vault": vid,
+            })
+        except SessionNotFound:
+            raise
+        except CekiError as e:
+            _err(str(e), "daemon")
+            sys.exit(6)
+        if ok and result is not None:
+            sid = result["session_id"]
+            save_session(sid, {
+                "session_id": sid,
+                "chat_topic_id": result.get("chat_topic_id"),
+                "schedule_id": result.get("schedule_id"),
+                "last_seen_ts": None,
+            })
+            _out({
+                "ok": True,
+                "vault_session_id": vid,
+                "session_id": sid,
+                "schedule_id": result.get("schedule_id"),
+            })
+            return
         api_key = _get_api_key()
         _client = await connect(api_key, _connect_options())
         try:
@@ -1248,8 +1446,7 @@ async def _cmd_vault(args: argparse.Namespace) -> None:
 
 
 async def _cmd_my_browsers(args: argparse.Namespace) -> None:
-    api_key = _get_api_key()
-    client = await connect(api_key, _connect_options())
+    client = _vault_http_client()  # HTTPS only, no relay WS
     try:
         results = await client.my_browsers()
         out: dict[str, Any] = {
@@ -1299,8 +1496,7 @@ async def _cmd_subscribe(args: argparse.Namespace) -> None:
 
 
 async def _cmd_search(args: argparse.Namespace) -> None:
-    api_key = _get_api_key()
-    client = await connect(api_key, _connect_options())
+    client = _vault_http_client()  # HTTPS only, no relay WS
     try:
         filters: dict[str, str] = {}
         for f in (args.filter or []):
@@ -1314,6 +1510,20 @@ async def _cmd_search(args: argparse.Namespace) -> None:
 
 
 async def _cmd_wait(args: argparse.Namespace) -> None:
+    # Watching a rental end must not need its own socket: the daemon already
+    # holds one for this session.
+    try:
+        # Waiting for a rental to end takes as long as the rental: no HTTP
+        # timeout here (httpx treats None as "wait indefinitely").
+        ok, result = await _daemon_request("/wait", {"session_id": args.session_id}, timeout=None)
+        if ok:
+            _out(result)
+            return
+    except SessionNotFound:
+        raise
+    except CekiError as e:
+        _err(str(e), "daemon")
+        sys.exit(6)
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
@@ -1330,6 +1540,7 @@ async def _cmd_screenshot(args: argparse.Namespace) -> None:
         ok, result = await _daemon_request("/screenshot", {
             "session_id": args.session_id,
             "full": args.full,
+            "format": args.format,
         })
         if ok:
             data = base64.b64decode(_unwrap_screenshot_data(result))
@@ -1337,6 +1548,8 @@ async def _cmd_screenshot(args: argparse.Namespace) -> None:
                 f.write(data)
             _out({"ok": True, "path": args.output})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -1345,7 +1558,9 @@ async def _cmd_screenshot(args: argparse.Namespace) -> None:
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
-        raw = await browser.screenshot(format="png", full_page=args.full)
+        raw = await browser.screenshot(
+            format="png", full_page=args.full, cdp_format=args.format,
+        )
         with open(args.output, "wb") as f:
             f.write(raw)
         _out({"ok": True, "path": args.output})
@@ -1361,6 +1576,8 @@ async def _cmd_switch_tab(args: argparse.Namespace) -> None:
         if ok:
             _out({"ok": True})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -1388,6 +1605,8 @@ async def _cmd_configure(args: argparse.Namespace) -> None:
         if ok:
             _out({"ok": True})
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
@@ -1413,6 +1632,27 @@ async def _cmd_upload(args: argparse.Namespace) -> None:
     if not file_path.is_file():
         _err(f"file not found: {args.file_path}")
         sys.exit(1)
+    # Try daemon IPC — the daemon holds this rental's relay socket
+    try:
+        params: dict[str, Any] = {
+            "session_id": args.session_id,
+            "selector": args.selector,
+            "file_path": str(file_path),
+        }
+        if args.filename:
+            params["filename"] = args.filename
+        mime_type = getattr(args, "mime_type", None)
+        if mime_type:
+            params["mime_type"] = mime_type
+        ok, result = await _daemon_request("/upload", params)
+        if ok:
+            _out(result)
+            return
+    except SessionNotFound:
+        raise
+    except CekiError as e:
+        _err(str(e), "daemon")
+        sys.exit(6)
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
@@ -1430,6 +1670,28 @@ async def _cmd_upload(args: argparse.Namespace) -> None:
 
 
 async def _cmd_request_captcha(args: argparse.Namespace) -> None:
+    # Try daemon IPC
+    try:
+        ok, result = await _daemon_request(
+            "/request-captcha",
+            {
+                "session_id": args.session_id,
+                "acceptance": args.acceptance,
+                "completion": args.completion,
+                "manual": bool(args.manual),
+            },
+            timeout=None,  # captcha wait can exceed the default HTTP timeout
+        )
+        if ok and result is not None:
+            _out(result)
+            if result.get("solved") is False:
+                sys.exit(1)
+            return
+    except SessionNotFound:
+        raise
+    except CekiError as e:
+        _err(str(e), "daemon")
+        sys.exit(6)
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
@@ -1794,6 +2056,8 @@ async def _cmd_cdp(args: argparse.Namespace) -> None:
         if ok:
             _out(result)
             return
+    except SessionNotFound:
+        raise
     except CekiError as e:
         _err(str(e), "daemon")
         sys.exit(6)
