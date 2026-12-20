@@ -1540,6 +1540,7 @@ async def _cmd_screenshot(args: argparse.Namespace) -> None:
         ok, result = await _daemon_request("/screenshot", {
             "session_id": args.session_id,
             "full": args.full,
+            "format": args.format,
         })
         if ok:
             data = base64.b64decode(_unwrap_screenshot_data(result))
@@ -1557,7 +1558,9 @@ async def _cmd_screenshot(args: argparse.Namespace) -> None:
     api_key = _get_api_key()
     client, browser = await _resume_browser(api_key, args.session_id)
     try:
-        raw = await browser.screenshot(format="png", full_page=args.full)
+        raw = await browser.screenshot(
+            format="png", full_page=args.full, cdp_format=args.format,
+        )
         with open(args.output, "wb") as f:
             f.write(raw)
         _out({"ok": True, "path": args.output})

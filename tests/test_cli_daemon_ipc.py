@@ -168,3 +168,52 @@ async def test_rest_commands_do_not_open_a_relay_socket(monkeypatch):
 
     assert calls == []
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_cli_screenshot_sends_format_to_daemon(monkeypatch, tmp_path):
+    seen: list[tuple[str, dict]] = []
+
+    async def fake_daemon_request(path, params=None, timeout=120.0):
+        seen.append((path, params or {}))
+        return True, {"data": "QUJD"}  # base64 "ABC"
+
+    monkeypatch.setattr(cli_mod, "_daemon_request", fake_daemon_request)
+    out_path = tmp_path / "shot.jpg"
+    args = cli_mod.build_parser().parse_args(
+        ["screenshot", "sess-1", "-o", str(out_path), "--format", "jpeg"],
+    )
+    await cli_mod._cmd_screenshot(args)
+
+    assert seen == [("/screenshot", {"session_id": "sess-1", "full": False, "format": "jpeg"})]
+    assert out_path.read_bytes() == b"ABC"
+
+
+def test_cli_screenshot_one_shot_uses_jpeg_cdp_format(monkeypatch, tmp_path):
+    import asyncio as _asyncio
+
+    calls: list[dict] = []
+
+    class _Browser:
+        async def screenshot(self, **kw):
+            calls.append(kw)
+            return b"\xff\xd8\xff\xe0JFIF"
+
+    class _Client:
+        _ws = None
+
+    async def fake_resume(api_key, sid):
+        return _Client(), _Browser()
+
+    monkeypatch.setattr(cli_mod, "_resume_browser", fake_resume)
+    monkeypatch.setenv("CEKI_API_KEY", "k")
+    # No live daemon on this port: the command must take the one-shot path.
+    monkeypatch.setenv("CEKI_DAEMON_PORT", "1")
+    out_path = tmp_path / "shot.jpg"
+    args = cli_mod.build_parser().parse_args(
+        ["screenshot", "sess-1", "-o", str(out_path), "--format", "jpeg"],
+    )
+    _asyncio.run(cli_mod._cmd_screenshot(args))
+
+    assert calls == [{"format": "png", "full_page": False, "cdp_format": "jpeg"}]
+    assert out_path.read_bytes().startswith(b"\xff\xd8")

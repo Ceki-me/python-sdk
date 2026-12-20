@@ -268,3 +268,25 @@ async def test_vault_save_forwards_meta_and_vault_id():
     assert kwargs["meta"] == {"k": "v"}
     assert kwargs["vault_id"] == 7
     assert kwargs["overwrite"] is True
+
+
+@pytest.mark.asyncio
+async def test_daemon_screenshot_forwards_format():
+    daemon = DaemonServer()
+    handler = _make_handler(daemon)
+    client = _make_client("key")
+    browser = _make_browser("sess-shot", client)
+    browser.screenshot = AsyncMock(return_value={"data": "QUJD"})
+    daemon._sessions["sess-shot"] = browser
+
+    res = await handler._handle_screenshot({"session_id": "sess-shot", "format": "jpeg"})
+    assert res == {"data": "QUJD"}
+    assert browser.screenshot.await_args.kwargs["cdp_format"] == "jpeg"
+    assert browser.screenshot.await_args.kwargs["format"] == "base64"
+
+    # No format param (older CLI / default) → png, preserving old behaviour.
+    await handler._handle_screenshot({"session_id": "sess-shot"})
+    assert browser.screenshot.await_args.kwargs["cdp_format"] == "png"
+
+    with pytest.raises(ValueError):
+        await handler._handle_screenshot({"session_id": "sess-shot", "format": "webp"})

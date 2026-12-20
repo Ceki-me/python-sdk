@@ -429,7 +429,12 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
     async def _handle_screenshot(self, params: dict) -> dict:
         browser = await self._resolve_browser(params)
         full = params.get("full", False)
-        resp = await browser.screenshot(format="base64", full_page=full)
+        fmt = params.get("format", "png")
+        if fmt not in ("png", "jpeg"):
+            raise ValueError(f"unsupported screenshot format: {fmt!r}")
+        resp = await browser.screenshot(
+            format="base64", full_page=full, cdp_format=fmt,
+        )
         data = _unwrap_screenshot_data(resp) if isinstance(resp, dict) else resp
         return {"data": data}
 

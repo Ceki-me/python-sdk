@@ -179,3 +179,41 @@ async def test_snapshot_double_nested_unwraps(browser: Browser):
     snap = await browser.snapshot()
     assert snap.screenshot == png_b64
     assert snap.chat == []
+
+
+async def test_screenshot_default_cdp_format_is_png(browser: Browser):
+    browser.send = AsyncMock(return_value={"data": "AAAA"})
+    await browser.screenshot()
+    sent = browser.send.call_args.args[0]
+    assert sent["params"]["format"] == "png"
+
+
+async def test_screenshot_cdp_format_jpeg_is_sent_and_returns_raw_bytes(browser: Browser):
+    raw = b"\xff\xd8\xff\xe0JFIF"
+    browser.send = AsyncMock(return_value={"data": base64.b64encode(raw).decode()})
+    result = await browser.screenshot(format="png", cdp_format="jpeg")
+    sent = browser.send.call_args.args[0]
+    assert sent["method"] == "Page.captureScreenshot"
+    assert sent["params"]["format"] == "jpeg"
+    assert result == raw
+
+
+async def test_screenshot_cdp_format_jpeg_with_quality(browser: Browser):
+    browser.send = AsyncMock(return_value={"data": "AAAA"})
+    await browser.screenshot(format="base64", cdp_format="jpeg", quality=80)
+    sent = browser.send.call_args.args[0]
+    assert sent["params"]["format"] == "jpeg"
+    assert sent["params"]["quality"] == 80
+
+
+async def test_screenshot_invalid_cdp_format_raises(browser: Browser):
+    with pytest.raises(ValueError, match="Unsupported cdp_format"):
+        await browser.screenshot(cdp_format="bogus")
+
+
+async def test_screenshot_non_jpeg_never_sends_quality(browser: Browser):
+    browser.send = AsyncMock(return_value={"data": "AAAA"})
+    await browser.screenshot(cdp_format="png", quality=80)
+    sent = browser.send.call_args.args[0]
+    assert sent["params"]["format"] == "png"
+    assert "quality" not in sent["params"]
