@@ -37,7 +37,7 @@ from ._subscription import ClientSubscription
 from ._vault import BrowserVault, ClientVault, VaultSession
 from .humanize import HumanProfile
 
-__version__ = "2.44.2"
+__version__ = "2.44.3"
 __all__ = [
     "connect",
     "ConnectOptions",
