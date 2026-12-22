@@ -35,6 +35,10 @@ from . import _provider as prov
 DEFAULT_INTERVAL_SEC = 900
 UPDATE_WAIT_SEC = 300
 MAX_ATTEMPTS_PER_DIGEST = 3
+#: Force the SDK update after the daemon has been busy this long (seconds).
+FORCE_UPDATE_AFTER_SEC = 6 * 60 * 60  # 6 h
+#: Env kill-switch: any non-empty value disables the force path.
+FORCE_UPDATE_ENV = "CEKI_AUTOUPDATER_NO_FORCE"
 UNIT_NAME = "ceki-autoupdater.service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 
@@ -66,6 +70,69 @@ PYPI_REGISTRY = "https://pypi.org/pypi/ceki-sdk/json"
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ── force-update state ────────────────────────────────────────────────────
+#
+# ``busySince`` — ISO timestamp of the first tick that saw a pending SDK
+# update blocked by live daemon sessions. Cleared once the update is applied
+# or the daemon is idle. Persisted so the 6 h window survives updater restarts.
+
+def state_path() -> Path:
+    override = (os.environ.get("CEKI_AUTOUPDATER_STATE") or "").strip()
+    if override:
+        return Path(override)
+    from ._state import ceki_home
+
+    return ceki_home() / "autoupdater-state.json"
+
+
+def read_state() -> dict[str, Any]:
+    try:
+        raw = json.loads(state_path().read_text())
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_state(state: dict[str, Any]) -> None:
+    try:
+        p = state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(state))
+    except Exception:
+        pass
+
+
+def force_update_enabled(env: dict[str, str] | None = None) -> bool:
+    """Team-wide default: force after FORCE_UPDATE_AFTER_SEC; env flag opts out."""
+    src = os.environ if env is None else env
+    v = src.get(FORCE_UPDATE_ENV)
+    return v is None or not str(v).strip()
+
+
+def note_busy(prev: dict[str, Any], version: str, now: float | None = None) -> dict[str, Any]:
+    """Record a busy tick. Resets when the candidate version changes."""
+    if prev.get("busyVersion") == version and prev.get("busySince"):
+        return prev
+    ts = time.time() if now is None else now
+    return {
+        "busySince": datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "busyVersion": version,
+    }
+
+
+def busy_age_sec(state: dict[str, Any], now: float | None = None) -> float:
+    raw = state.get("busySince")
+    if not raw:
+        return 0.0
+    try:
+        parsed = datetime.strptime(str(raw), "%Y-%m-%dT%H:%M:%SZ")
+        t = parsed.replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+    ts = time.time() if now is None else now
+    return max(0.0, ts - t)
 
 
 def log_line(msg: str) -> None:
@@ -466,6 +533,10 @@ def tick(
     skip_sdk: bool = False,
     skip_providers: bool = False,
     notify: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    now: Callable[[], float] | None = None,
+    read_state_fn: Callable[[], dict[str, Any]] | None = None,
+    write_state_fn: Callable[[dict[str, Any]], None] | None = None,
+    force_enabled_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {"sdk": None, "providers": []}
 
@@ -473,12 +544,28 @@ def tick(
         try:
             current = installed_version()
             latest = latest_pypi_version()
+            load_state = read_state_fn or read_state
+            save_state = write_state_fn or write_state
             if is_newer(latest, current):
                 sessions = daemon_session_count()
-                if sessions is None or sessions == 0:
+                clock = now or time.time
+                force_on = (force_enabled_fn or force_update_enabled)()
+                state = load_state()
+                force = (
+                    state.get("busyVersion") == latest
+                    and busy_age_sec(state, clock()) >= FORCE_UPDATE_AFTER_SEC
+                )
+                if sessions is None or sessions == 0 or (force and force_on):
+                    if force and sessions is not None and sessions > 0:
+                        age_min = int(busy_age_sec(state, clock()) // 60)
+                        log_line(
+                            f"sdk force update {current} -> {latest}: "
+                            f"daemon busy for {age_min} min with {sessions} sessions"
+                        )
                     res = install_python_package(str(latest))
                     if res["ok"]:
                         restart_sdk_daemon()
+                        save_state({})
                         report["sdk"] = {"ok": True, "detail": f"{current} -> {latest}"}
                         log_line(f"sdk updated {current} -> {latest}")
                     else:
@@ -486,9 +573,17 @@ def tick(
                         report["sdk"] = {"ok": False, "detail": detail}
                         log_line(f"sdk update failed: {res['errors']}")
                 else:
+                    nxt = note_busy(state, str(latest), clock())
+                    if nxt.get("busySince") != state.get("busySince"):
+                        save_state(nxt)
+                    age_min = int(busy_age_sec(nxt, clock()) // 60)
                     detail = f"daemon busy ({sessions} sessions) — retry next tick"
+                    if age_min > 0:
+                        detail += f" [blocked {age_min} min]"
                     report["sdk"] = {"ok": False, "detail": detail}
             else:
+                if load_state().get("busySince") is not None:
+                    save_state({})
                 report["sdk"] = {"ok": True, "detail": f"up to date ({current})"}
         except Exception as e:  # noqa: BLE001
             report["sdk"] = {"ok": False, "detail": f"sdk update error: {e}"}

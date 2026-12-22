@@ -1,6 +1,15 @@
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
+
+# Keep tests from writing to the real ~/.ceki/autoupdater-state.json.
+os.environ.setdefault(
+    "CEKI_AUTOUPDATER_STATE",
+    str(Path(tempfile.gettempdir()) / f"ceki-autoupdater-state-test-{os.getpid()}.json"),
+)
 
 from ceki_sdk import _autoupdater as au
 from ceki_sdk import _provider as prov
@@ -218,3 +227,153 @@ def test_build_run_args_daemon_proxy_env():
     assert "CEKI_PROXY_URL=http://u:p@h:3128" in joined
     assert "--env-file /abs/p.env" in joined
     assert "FOO=bar" in joined
+
+
+# ── autoupdater: force update after long busy ─────────────────────────────
+
+def test_force_updates_busy_daemon_after_window():
+    state = au.note_busy({}, "2.45.0", now=1_000_000.0)
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.0"), \
+         patch.object(au, "daemon_session_count", return_value=2), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(
+             au, "install_python_package",
+             return_value={"ok": True, "envs": ["/x"], "errors": []},
+         ) as install, \
+         patch.object(au, "restart_sdk_daemon", return_value=True) as restart:
+        rep = au.tick(
+            skip_providers=True,
+            now=lambda: 1_000_000.0 + au.FORCE_UPDATE_AFTER_SEC + 1,
+            read_state_fn=lambda: state,
+            write_state_fn=lambda s: None,
+            force_enabled_fn=lambda: True,
+        )
+    assert install.called is True
+    assert restart.called is True
+    assert rep["sdk"]["ok"] is True
+
+
+def test_force_waits_when_window_not_reached():
+    state = {**au.note_busy({}, "2.45.0", now=1_000_000.0)}
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.0"), \
+         patch.object(au, "daemon_session_count", return_value=2), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(au, "install_python_package") as install, \
+         patch.object(au, "restart_sdk_daemon", return_value=True):
+        rep = au.tick(
+            skip_providers=True,
+            now=lambda: 1_000_000.0 + au.FORCE_UPDATE_AFTER_SEC - 1,
+            read_state_fn=lambda: state,
+            write_state_fn=lambda s: None,
+            force_enabled_fn=lambda: True,
+        )
+    assert install.called is False
+    assert "busy" in rep["sdk"]["detail"]
+
+
+def test_force_disabled_by_env_flag():
+    state = {"busySince": "2000-01-01T00:00:00Z", "busyVersion": "2.45.0"}
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.0"), \
+         patch.object(au, "daemon_session_count", return_value=2), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(au, "install_python_package") as install, \
+         patch.object(au, "restart_sdk_daemon", return_value=True):
+        rep = au.tick(
+            skip_providers=True,
+            now=lambda: 5_000_000_000.0,
+            read_state_fn=lambda: state,
+            write_state_fn=lambda s: None,
+            force_enabled_fn=lambda: False,
+        )
+    assert install.called is False
+    assert "busy" in rep["sdk"]["detail"]
+
+
+def test_busy_since_persisted_and_reused():
+    writes: list[dict] = []
+
+    def save(state):
+        writes.append(state)
+
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.0"), \
+         patch.object(au, "daemon_session_count", return_value=1), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(au, "install_python_package") as install, \
+         patch.object(au, "restart_sdk_daemon", return_value=True):
+        au.tick(
+            skip_providers=True,
+            now=lambda: 1000.0,
+            read_state_fn=lambda: writes[-1] if writes else {},
+            write_state_fn=save,
+            force_enabled_fn=lambda: True,
+        )
+        first = writes[-1]["busySince"]
+        au.tick(
+            skip_providers=True,
+            now=lambda: 2000.0,
+            read_state_fn=lambda: writes[-1] if writes else {},
+            write_state_fn=save,
+            force_enabled_fn=lambda: True,
+        )
+    assert install.called is False
+    assert len(writes) == 1
+    assert writes[0]["busySince"] == first
+    assert writes[0]["busyVersion"] == "2.45.0"
+
+
+def test_busy_window_resets_for_new_version():
+    state = {"busySince": "2000-01-01T00:00:00Z", "busyVersion": "2.45.0"}
+    written: list[dict] = []
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.1"), \
+         patch.object(au, "daemon_session_count", return_value=1), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(au, "install_python_package") as install, \
+         patch.object(au, "restart_sdk_daemon", return_value=True):
+        au.tick(
+            skip_providers=True,
+            now=lambda: 5_000_000_000.0,
+            read_state_fn=lambda: state,
+            write_state_fn=written.append,
+            force_enabled_fn=lambda: True,
+        )
+    assert install.called is False
+    assert written and written[0]["busyVersion"] == "2.45.1"
+
+
+def test_busy_state_cleared_after_update():
+    state = {"busySince": "2000-01-01T00:00:00Z", "busyVersion": "2.45.0"}
+    written: list[dict] = []
+    with patch.object(au, "installed_version", return_value="2.44.2"), \
+         patch.object(au, "latest_pypi_version", return_value="2.45.0"), \
+         patch.object(au, "daemon_session_count", return_value=0), \
+         patch.object(au, "log_line", side_effect=_no_log), \
+         patch.object(
+             au, "install_python_package",
+             return_value={"ok": True, "envs": ["/x"], "errors": []},
+         ), \
+         patch.object(au, "restart_sdk_daemon", return_value=True):
+        au.tick(
+            skip_providers=True,
+            read_state_fn=lambda: state,
+            write_state_fn=written.append,
+            force_enabled_fn=lambda: True,
+        )
+    assert written == [{}]
+
+
+def test_force_update_enabled_defaults_and_env():
+    assert au.force_update_enabled({}) is True
+    assert au.force_update_enabled({au.FORCE_UPDATE_ENV: "1"}) is False
+    assert au.force_update_enabled({au.FORCE_UPDATE_ENV: ""}) is True
+
+
+def test_note_busy_and_busy_age_helpers():
+    first = au.note_busy({}, "2.45.0", now=1000.0)
+    assert first == {"busySince": "1970-01-01T00:16:40Z", "busyVersion": "2.45.0"}
+    assert au.note_busy(first, "2.45.0", now=9000.0) == first
+    assert au.busy_age_sec(first, 1060.0) == 60.0

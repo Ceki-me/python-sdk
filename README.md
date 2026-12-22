@@ -603,7 +603,11 @@ The token is issued for one specific browser and cannot be reused for another.
 The SDK installs a background service (`ceki autoupdater install|uninstall|status`)
 that ticks every 15 minutes and, independently:
 - upgrades the `ceki-sdk` package when a newer version is on PyPI and the SDK
-  daemon has no live sessions (failures retry next tick, silently);
+  daemon has no live sessions (failures retry next tick, silently). If the
+  daemon stays busy for more than 6 hours with a pending update, the update is
+  applied anyway (the daemon restarts, live sessions end). Set
+  `CEKI_AUTOUPDATER_NO_FORCE=1` to never force the update — it will then wait
+  for an idle daemon indefinitely;
 - updates registered provider images: skips digests that already failed 3
   times, defers while the provider has active rentals, recreates the
   container, waits up to 300 s for online, and rolls back + reports to
