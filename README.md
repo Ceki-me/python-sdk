@@ -586,7 +586,7 @@ Pass `--app` to run the classic single-browser app launcher instead
 `max_sessions` setting; `--max-sessions N` overrides it.
 
 ```bash
-export CEKI_PROVIDER_TOKEN=<one-time browser token from your dashboard>
+export CEKI_PROVIDER_TOKEN='<one-time browser token from your dashboard>'
 
 ceki provider run --max-sessions 3 --env-file ~/.ceki/p1.env
 ceki provider run --app --env-file ~/.ceki/p1.env          # single-browser app mode
@@ -595,6 +595,16 @@ ceki provider ls                      # registered instances
 ceki provider logs <name> --tail 100
 ceki provider down <name>             # or --all
 ```
+
+> **Always quote the token.** A provider token looks like `2712|6eEsy…` — the
+> `|` is part of the token. In a shell an unquoted `|` is a pipe, so
+> `--token 2712|6eEsy…` gets split into two commands and the second half fails
+> with `command not found`. Wrap it in single quotes, both in `export` and
+> when passed inline:
+>
+> ```bash
+> ceki provider run --token '2712|6eEsy…'
+> ```
 
 The token is issued for one specific browser and cannot be reused for another.
 
