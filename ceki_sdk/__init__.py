@@ -1,6 +1,7 @@
 from ._browser import Browser
 from ._captcha import CaptchaResult
 from ._captcha_solver import CaptchaSolver, SolvedCaptcha
+from ._challenge import looks_like_challenge
 from ._client import Client
 from ._connect import ConnectOptions, connect
 from ._exceptions import (
@@ -9,6 +10,7 @@ from ._exceptions import (
     CaptchaTimeoutError,
     CdpUnrecoverable,
     CekiError,
+    CloudflareChallengeError,
     ConnectionLost,
     InsufficientFunds,
     NotOwner,
@@ -76,6 +78,8 @@ __all__ = [
     "CaptchaResult",
     "CaptchaError",
     "CaptchaTimeoutError",
+    "CloudflareChallengeError",
+    "looks_like_challenge",
     "SolvedCaptcha",
     "CaptchaSolver",
 ]

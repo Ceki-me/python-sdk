@@ -386,6 +386,7 @@ class DaemonHTTPHandler(BaseHTTPRequestHandler):
             human=human,
             content=params.get("content", True) is not False,
             viewport_only=bool(params.get("viewport_only", False)),
+            solve_challenge=bool(params.get("solve_challenge", False)),
         )
 
     async def _handle_click(self, params: dict) -> None:

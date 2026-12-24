@@ -202,6 +202,7 @@ async def test_cli_navigate_emits_the_graph():
     args.raw = False
     args.no_content = False
     args.viewport_only = False
+    args.solve_challenge = False
 
     browser = MagicMock()
     browser.navigate = AsyncMock(return_value={"ok": True, "compact": "[01] a 'Home'"})
@@ -216,6 +217,7 @@ async def test_cli_navigate_emits_the_graph():
 
     browser.navigate.assert_awaited_once_with(
         "https://example.com/", human=False, content=True, viewport_only=False,
+        solve_challenge=False,
     )
     out.assert_called_once_with({"ok": True, "compact": "[01] a 'Home'"})
 
@@ -235,6 +237,7 @@ async def test_daemon_navigate_passes_content_flags():
 
     browser.navigate.assert_awaited_once_with(
         "https://example.com/", human=False, content=False, viewport_only=True,
+        solve_challenge=False,
     )
     assert result == {"ok": True}
 
