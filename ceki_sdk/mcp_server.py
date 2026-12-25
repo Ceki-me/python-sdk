@@ -151,13 +151,16 @@ def build_server() -> FastMCP:
         timeout: float = 30.0,
         content: bool = True,
         viewport_only: bool = False,
+        solve_challenge: bool = False,
     ) -> dict[str, Any]:
         """Navigate the active browser to a URL and return the loaded page as a
         token-lean interaction graph — same ``nodes``/``compact`` shape as
         ``browser_page``, so no second call is needed. Set ``content=False`` to
-        get only the navigation result."""
+        get only the navigation result. Set ``solve_challenge=True`` to click
+        through a Cloudflare interstitial (default off)."""
         result = await _require_browser().navigate(
             url, timeout=timeout, content=content, viewport_only=viewport_only,
+            solve_challenge=solve_challenge,
         )
         return dict(result or {})
 

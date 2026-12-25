@@ -790,6 +790,7 @@ async def _cmd_action(args: argparse.Namespace) -> None:
 async def _cmd_navigate(args: argparse.Namespace) -> None:
     content = not getattr(args, "no_content", False)
     viewport_only = getattr(args, "viewport_only", False)
+    solve_challenge = getattr(args, "solve_challenge", False)
     # Try daemon IPC
     try:
         ok, result = await _daemon_request("/navigate", {
@@ -798,6 +799,7 @@ async def _cmd_navigate(args: argparse.Namespace) -> None:
             "human": _human_flag(args),
             "content": content,
             "viewport_only": viewport_only,
+            "solve_challenge": solve_challenge,
         })
         if ok:
             _out(result)
@@ -817,6 +819,7 @@ async def _cmd_navigate(args: argparse.Namespace) -> None:
             human=_human_flag(args),
             content=content,
             viewport_only=viewport_only,
+            solve_challenge=solve_challenge,
         )
         _out(result)
     finally:
@@ -2118,6 +2121,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Return only the navigation result, skip the zerodom graph")
     p_nav.add_argument("--viewport-only", action="store_true",
                        help="Drop graph nodes outside the viewport")
+    p_nav.add_argument("--solve-challenge", action="store_true",
+                       help="Click through a Cloudflare interstitial (default off)")
 
     p_page = sub.add_parser("page", help="Interaction graph of the page (zerodom)")
     p_page.add_argument("session_id", help="Session ID")

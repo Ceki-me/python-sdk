@@ -420,6 +420,7 @@ class Browser:
         human: bool | None = None,
         content: bool = True,
         viewport_only: bool = False,
+        solve_challenge: bool = False,
     ) -> dict:
         """Navigate the active tab, then return the page body as a zerodom graph.
 
@@ -449,6 +450,12 @@ class Browser:
                 returns only the navigation result and skips the parse — handy
                 when several navigations run in a row.
             viewport_only: Drop graph nodes outside the viewport.
+            solve_challenge: Opt in to Cloudflare interstitial handling
+                (default ``False``). When on, the page is classified after
+                load; a challenge is clicked through and re-checked before the
+                graph is parsed and the result carries ``challenge_solved:
+                True``. Hard refusals raise :class:`CloudflareChallengeError`.
+                With the default off, no extra CDP commands are sent.
 
         Returns:
             ``{"ok": True, "url": ..., "frameId": ..., "nodes": [...],
@@ -496,6 +503,12 @@ class Browser:
         if is_error_page:
             return nav
 
+        # Opt-in Cloudflare handling: nothing below runs unless explicitly
+        # asked, so the default path makes zero extra CDP calls.
+        if solve_challenge:
+            if await self._resolve_challenge(timeout):
+                nav["challenge_solved"] = True
+
         try:
             graph = await self._graph_payload(
                 url=nav["url"], viewport_only=viewport_only, timeout=timeout,
@@ -507,6 +520,84 @@ class Browser:
             # The page did load — a missing optional dependency or a page that
             # blanks its body must never turn a successful navigation into an error.
             return {**nav, "warning": str(exc)}
+
+    async def _resolve_challenge(self, timeout: float) -> bool:
+        """Classify the loaded page and, when it is a Cloudflare challenge,
+        click through it and re-check.
+
+        ``blocked`` and ``unknown`` pages raise
+        :class:`CloudflareChallengeError` with the matching ``kind``. Returns
+        True when a challenge was solved, False when the page was already ok.
+        """
+        from ._challenge import _now, classify_page
+        from ._challenge import solve_challenge as solve_page
+        from ._exceptions import CloudflareChallengeError
+
+        classified = await classify_page(self, timeout=min(timeout, 15.0))
+        if classified["state"] == "blocked":
+            raise CloudflareChallengeError(classified.get("kind") or "ip")
+        if classified["state"] == "unknown":
+            raise CloudflareChallengeError("unknown")
+        if classified["state"] == "ok":
+            return False
+
+        # The caller's timeout doubles as the solve budget: a small one must
+        # bound the click-through, not be stretched out.
+        deadline = _now() + timeout
+        solved = await solve_page(self, deadline)
+        if not solved:
+            raise CloudflareChallengeError("unknown", "cloudflare challenge not solved")
+        # The challenge resolves into a fresh document; wait for it to settle
+        # before parsing, otherwise the DOM is still the challenge shell.
+        await self._wait_for_load()
+
+        # solve_challenge reports success as soon as the page stops looking
+        # like a challenge — a challenge that reloads into *another* challenge
+        # passes that check. Re-classify so an interstitial is never returned
+        # as content.
+        classified = await classify_page(self, timeout=min(timeout, 15.0))
+        if classified["state"] == "blocked":
+            raise CloudflareChallengeError(
+                classified.get("kind") or "ip",
+                "blocked by Cloudflare after solving",
+            )
+        if classified["state"] == "unknown":
+            raise CloudflareChallengeError("unknown", "page state unreadable after solving")
+        if classified["state"] == "challenge":
+            raise CloudflareChallengeError(
+                "unknown", "cloudflare challenge still present after solving",
+            )
+        return True
+
+    async def solve_challenge(self, *, timeout: float = 25.0) -> dict:
+        """Try to clear a Cloudflare interstitial on the current page, without
+        navigating.
+
+        Returns ``{"solved": True}`` once the page reads back clean;
+        ``blocked`` refusals come back as
+        ``{"solved": False, "kind": "ip"|"geo"|"verification"}`` instead of
+        raising, so a caller can inspect the refusal. ``timeout`` is the total
+        click-through budget in seconds (default 25).
+        """
+        from ._challenge import _now, classify_page
+        from ._challenge import solve_challenge as solve_page
+
+        classified = await classify_page(self, timeout=min(timeout, 15.0))
+        if classified["state"] == "blocked":
+            return {"solved": False, "kind": classified.get("kind") or "ip"}
+        if classified["state"] == "unknown":
+            return {"solved": False, "kind": "unknown"}
+        if classified["state"] == "ok":
+            return {"solved": True}
+
+        deadline = _now() + timeout
+        solved = await solve_page(self, deadline)
+        if not solved:
+            return {"solved": False, "kind": "unknown"}
+        after = await classify_page(self, timeout=min(timeout, 15.0))
+        if after["state"] == "ok":
+            return {"solved": True}
+        return {"solved": False, "kind": after.get("kind") or "unknown"}
 
     async def _wait_for_load(self, *, max_wait: float = 15.0) -> None:
         """Wait for the document started by ``Page.navigate`` to finish loading.

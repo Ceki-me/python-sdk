@@ -68,3 +68,27 @@ class CaptchaTimeoutError(CaptchaError):
     def __init__(self, phase: str):
         super().__init__(f"captcha timeout: {phase}")
         self.phase = phase
+
+
+class CloudflareChallengeError(CekiError):
+    """The target refused the request or a Cloudflare interstitial could not
+    be cleared.
+
+    ``kind`` says which shape of refusal it was:
+
+      - ``ip``           egress IP burned ("Humans only" / 1020 / network security)
+      - ``geo``          the target does not serve the egress region
+      - ``verification`` "Additional Verification Required", no widget to click
+      - ``unknown``      the page could not be read at all (CDP failure), or
+                         the challenge did not clear
+    """
+
+    def __init__(self, kind: str, message: str | None = None):
+        if message is None:
+            message = (
+                "cloudflare page state unreadable"
+                if kind == "unknown"
+                else f"cloudflare blocked ({kind})"
+            )
+        super().__init__(message)
+        self.kind = kind
